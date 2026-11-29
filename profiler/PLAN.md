@@ -130,7 +130,7 @@ Status: `todo` · `in-progress` · `review` · `ready` (PR passed review, awaiti
 | P1.5b | Benchmark change: fix project-then-sample bias in fidelity verifiers (metrics 1.9.0) | P1.5 | merged (PR #30) |
 | P1.8e | Refresh BASELINE.md under the fixed harness (metrics 1.9.0); serial run on a quiet machine | P1.5b | todo |
 | P1.6e | Discriminator-first accuracy gate: log-loss gap vs real-vs-real, key/ID feature exclusion (retail ceiling AUC 0.71), cross-table discriminator, policy 3.0.0 (contract `.polly/contracts/p1-6e-discriminator-first.md`) | P1.6d, P3.4a | queued (retail ceiling investigation running) |
-| P1.6g | Raise local fidelity parallelism (3 -> ~6, measured on a quiet machine); remote Databricks fidelity deferred | P1.6e | queued |
+| P1.6g | Raise local fidelity parallelism (3 -> ~6, measured on a quiet machine); remote Databricks fidelity deferred | P1.6e | deferred |
 | P1.6h | Composite secondary path: once a dataset's discriminator AUC <= ~0.75, allow composite gains (>= 0.01, CI > 0) that don't worsen the discriminator gap beyond noise; thresholds calibrated from the policy-3 baseline | P1.6e, rsi-0009 | deferred (trigger: AUC leaves saturation) |
 | P3.1b | Long-term: streaming parity for batch-only fields (Pearson, histograms, Cramer's V, patterns; then quantile and frequent-item sketches) and a streaming-vs-batch check in the benchmark | P3.1 | deferred (long-term) |
 | P3.4a | Benchmark change (logged as benchmark_change, never mixed with a profiler proposal): wire real datasets into fidelity/evaluate as a separate HOLDOUT suite: skip structure scoring for ground_truth none; split each export into disjoint PK-hash halves for profiled sample vs privacy holdout, and use them for the real-vs-real ceiling | P3.4 | todo |
