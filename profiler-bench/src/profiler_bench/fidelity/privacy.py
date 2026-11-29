@@ -1786,7 +1786,7 @@ def _k_violations(
                 .count()
                 .collect()
             }
-            rare = sum(1 for literal in set(literals) if counts.get(literal, 0) < k)
+            rare = float(sum(1 for literal in set(literals) if counts.get(literal, 0) < k))
             if rare:
                 violations[f"{table.name}.{label}"] = float(rare)
     for key, rare in _conditioning_k_violations(profile, real, k).items():
