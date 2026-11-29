@@ -64,13 +64,8 @@ def sample(profile: Profile, spark: SparkSession, *, seed: int, scale: float = 1
         count = round(table.row_count * scale)
         candidate_count = count * 4 if _expression_constraints(table) else count
         columns = _generate_table(table, candidate_count, seed, report)
-        conditioned = any(r.child_table == table.name and r.conditioning is not None for r in relationships)
-        if conditioned:
-            _apply_relationships(table, columns, values, tables_by_name, relationships, seed, report)
-            _apply_constraints(table, columns, report)
-        else:
-            _apply_constraints(table, columns, report)
-            _apply_relationships(table, columns, values, tables_by_name, relationships, seed, report)
+        _apply_constraints(table, columns, report)
+        _apply_relationships(table, columns, values, tables_by_name, relationships, seed, report)
         protected = {
             name
             for relationship in relationships
@@ -678,6 +673,12 @@ def _apply_conditioned_child(
     if conditioning is None or conditioning.child_column is None:
         return
     child_name = conditioning.child_column
+    child_column = next(column for column in table.columns if column.name == child_name)
+    enumerations = [
+        constraint
+        for constraint in table.check_constraints or []
+        if isinstance(constraint, EnumerationConstraint) and constraint.column == child_name
+    ]
     applied = False
     assert parent_cells is not None
     for cell in relationship.conditioning.cells:
@@ -690,9 +691,19 @@ def _apply_conditioned_child(
         ]
         if not eligible:
             continue
-        weights = np.asarray([value.count for value in cell.child_values], dtype=float)
+        values = [
+            value
+            for value in cell.child_values
+            if all(
+                _literal(value.value, child_column) in {_literal(item, child_column) for item in constraint.values}
+                for constraint in enumerations
+            )
+        ]
+        if not values:
+            continue
+        weights = np.asarray([value.count for value in values], dtype=float)
         counts = rng.multinomial(len(eligible), _probabilities(weights))
-        draws = np.repeat(np.asarray([value.value for value in cell.child_values], dtype=object), counts)
+        draws = np.repeat(np.asarray([value.value for value in values], dtype=object), counts)
         rng.shuffle(draws)
         for position, value in zip(eligible, draws.tolist(), strict=True):
             columns[child_name][position] = value
@@ -716,7 +727,7 @@ def _conditioned_fanout_indexes(
             (
                 _draw_conditioned_fanout(cell.fan_out, rng)
                 if cell is not None
-                else (_draw_fanout(fallback, rng) if fallback is not None else default)
+                else (_fallback_fanout_weight(fallback, rng) if fallback is not None else default)
             )
             for cell in cells
         ],
@@ -747,6 +758,10 @@ def _draw_fanout(stats: FanOutStats, rng: np.random.Generator) -> float:
 def _draw_conditioned_fanout(stats: ConditionedFanOutStats, rng: np.random.Generator) -> float:
     value = rng.normal(stats.mean, stats.stddev) if stats.stddev is not None else stats.mean
     return max(0.0, float(value))
+
+
+def _fallback_fanout_weight(stats: FanOutStats, rng: np.random.Generator) -> float:
+    return max(0.0, _draw_fanout(stats, rng))
 
 
 def _adjust_variable_counts(

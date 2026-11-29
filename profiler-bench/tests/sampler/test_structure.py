@@ -94,7 +94,13 @@ def test_parent_conditioning_controls_fanout_and_child_category(spark: SparkSess
     category = StringStats(
         top_values=[ValueFrequency(value="A", frequency=0.5), ValueFrequency(value="B", frequency=0.5)]
     )
-    kind = StringStats(top_values=[ValueFrequency(value="x", frequency=0.5), ValueFrequency(value="y", frequency=0.5)])
+    kind = StringStats(
+        top_values=[
+            ValueFrequency(value="x", frequency=0.4),
+            ValueFrequency(value="y", frequency=0.4),
+            ValueFrequency(value="z", frequency=0.2),
+        ]
+    )
     parent = TableProfile(
         name="parent",
         row_count=100,
@@ -105,18 +111,24 @@ def test_parent_conditioning_controls_fanout_and_child_category(spark: SparkSess
         name="child",
         row_count=500,
         columns=[column("parent_id", LogicalType.INT64), column("kind", LogicalType.STRING, string=kind)],
+        check_constraints=[
+            EnumerationConstraint(column="kind", values=["x", "y"], min_value_count=10, satisfied_fraction=1)
+        ],
     )
     cells = [
         ConditioningCell(
             parent_value="A",
             parent_count=50,
-            fan_out=ConditionedFanOutStats(mean=8),
-            child_values=[ConditionedValue(value="x", count=400, parent_count=50)],
+            fan_out=ConditionedFanOutStats(mean=8, contributing_parents=50),
+            child_values=[
+                ConditionedValue(value="x", count=200, parent_count=50),
+                ConditionedValue(value="z", count=200, parent_count=50),
+            ],
         ),
         ConditioningCell(
             parent_value="B",
             parent_count=50,
-            fan_out=ConditionedFanOutStats(mean=2),
+            fan_out=ConditionedFanOutStats(mean=2, contributing_parents=50),
             child_values=[ConditionedValue(value="y", count=100, parent_count=50)],
         ),
     ]
@@ -131,11 +143,14 @@ def test_parent_conditioning_controls_fanout_and_child_category(spark: SparkSess
     configured = profile(parent, child).model_copy(update={"relationships": [relationship]})
 
     result = sample(configured, spark, seed=28)
-    joined = result.tables["child"].join(result.tables["parent"], F.col("parent_id") == F.col("id"))
+    children = result.tables["child"]
+    parents = result.tables["parent"]
+    joined = children.join(parents, F.col("parent_id") == F.col("id"))
     counts = {(row.segment, row.kind): row["count"] for row in joined.groupBy("segment", "kind").count().collect()}
 
     assert set(counts) == {("A", "x"), ("B", "y")}
     assert counts[("A", "x")] > counts[("B", "y")]
+    assert children.join(parents, children.parent_id == parents.id, "left_anti").count() == 0
     report = result.report.columns["child.parent_id"]
     assert "relationship.conditioning.fan_out" in report.used
     assert "relationship.conditioning.fan_out.discretized" in report.approximated
@@ -153,9 +168,19 @@ def test_conditioning_bins_convert_exact_types_and_ignore_nulls() -> None:
         scale=2,
         numeric=NumericStats(histogram={"edges": ["0.00", "1.50", "3.00"], "counts": [10, 10]}),
     )
-    int_cells = [ConditioningCell(parent_bin={"lower": "10", "upper": "20"}, parent_count=10, fan_out={"mean": 1})]
+    int_cells = [
+        ConditioningCell(
+            parent_bin={"lower": "10", "upper": "20"},
+            parent_count=10,
+            fan_out={"mean": 1, "contributing_parents": 10},
+        )
+    ]
     decimal_cells = [
-        ConditioningCell(parent_bin={"lower": "1.50", "upper": "3.00"}, parent_count=10, fan_out={"mean": 1})
+        ConditioningCell(
+            parent_bin={"lower": "1.50", "upper": "3.00"},
+            parent_count=10,
+            fan_out={"mean": 1, "contributing_parents": 10},
+        )
     ]
 
     assert core._conditioning_cell(15, int_cells, int_column, 20) is int_cells[0]
@@ -194,7 +219,7 @@ def test_conditioning_unmatched_fallback_is_deterministic_and_preserves_child_nu
         parent_table="parent",
         parent_columns=["id"],
         coverage=1,
-        fan_out=FanOutStats(min=0, max=20, mean=1),
+        fan_out=FanOutStats(min=0, max=20, mean=1, stddev=100),
         conditioning=RelationshipConditioning(
             parent_column="segment",
             child_column="kind",
@@ -202,7 +227,7 @@ def test_conditioning_unmatched_fallback_is_deterministic_and_preserves_child_nu
                 ConditioningCell(
                     parent_value="A",
                     parent_count=50,
-                    fan_out=ConditionedFanOutStats(mean=8),
+                    fan_out=ConditionedFanOutStats(mean=8, contributing_parents=50),
                     child_values=[ConditionedValue(value="x", count=200, parent_count=50)],
                 )
             ],
@@ -221,7 +246,9 @@ def test_conditioning_unmatched_fallback_is_deterministic_and_preserves_child_nu
 
 
 def test_unmatched_conditioning_without_global_fanout_uses_average_weight() -> None:
-    cell = ConditioningCell(parent_value="A", parent_count=10, fan_out=ConditionedFanOutStats(mean=0))
+    cell = ConditioningCell(
+        parent_value="A", parent_count=10, fan_out=ConditionedFanOutStats(mean=0, contributing_parents=0)
+    )
     relationship = Relationship(
         child_table="child",
         child_columns=["parent_id"],
@@ -238,6 +265,29 @@ def test_unmatched_conditioning_without_global_fanout_uses_average_weight() -> N
     assert set(indexes) == {1}
     assert conditioned_used is True
     assert fallback_used is False
+
+
+def test_negative_global_fanout_fallback_draw_is_clipped() -> None:
+    cell = ConditioningCell(
+        parent_value="A", parent_count=10, fan_out=ConditionedFanOutStats(mean=1, contributing_parents=1)
+    )
+    relationship = Relationship(
+        child_table="child",
+        child_columns=["parent_id"],
+        parent_table="parent",
+        parent_columns=["id"],
+        coverage=1,
+        fan_out=FanOutStats(min=0, max=100, mean=0, stddev=100),
+        conditioning=RelationshipConditioning(parent_column="segment", cells=[cell]),
+    )
+
+    indexes, conditioned_used, fallback_used = core._conditioned_fanout_indexes(
+        20, [cell, None, None], relationship, np.random.default_rng(0)
+    )
+
+    assert len(indexes) == 20
+    assert conditioned_used is True
+    assert fallback_used is True
 
 
 def test_range_enumeration_and_comparison_constraints_hold(spark: SparkSession) -> None:

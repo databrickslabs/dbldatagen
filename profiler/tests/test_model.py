@@ -164,7 +164,7 @@ def test_relationship_conditioning_is_k_safe_and_references_published_values(
             {
                 "parent_value": "A",
                 "parent_count": 4,
-                "fan_out": {"mean": 1.5, "stddev": 0.5},
+                "fan_out": {"mean": 1.5, "stddev": 0.5, "contributing_parents": 4},
                 "child_values": [{"value": "x", "count": 6, "parent_count": 4}],
             }
         ],
@@ -183,6 +183,12 @@ def test_relationship_conditioning_is_k_safe_and_references_published_values(
     parsed = load_profile(minimal_profile, strict=True)
     assert parsed.relationships is not None and parsed.relationships[0].conditioning is not None
 
+    without_unsafe_stddev = deepcopy(minimal_profile)
+    fan_out = without_unsafe_stddev["relationships"][0]["conditioning"]["cells"][0]["fan_out"]
+    fan_out["contributing_parents"] = 1
+    fan_out.pop("stddev")
+    load_profile(without_unsafe_stddev, strict=True)
+
     for field, value in (("parent_count", 1), ("parent_value", "unpublished")):
         invalid = deepcopy(minimal_profile)
         invalid["relationships"][0]["conditioning"]["cells"][0][field] = value
@@ -197,6 +203,9 @@ def test_relationship_conditioning_is_k_safe_and_references_published_values(
         ("child_parent_count", 1),
         ("child_value", "unpublished"),
         ("fan_out_extreme", 0),
+        ("missing_fan_out_contributors", None),
+        ("fan_out_contributors", 1),
+        ("too_many_contributors", 5),
         ("duplicate_cell", None),
         ("parent_count_total", 5),
         ("unknown_parent_column", "missing"),
@@ -217,6 +226,10 @@ def test_invalid_relationship_conditioning_is_rejected(
         cell["child_values"][0]["value"] = value
     elif name == "fan_out_extreme":
         cell["fan_out"]["min"] = value
+    elif name == "missing_fan_out_contributors":
+        cell["fan_out"].pop("contributing_parents")
+    elif name in {"fan_out_contributors", "too_many_contributors"}:
+        cell["fan_out"]["contributing_parents"] = value
     elif name == "duplicate_cell":
         minimal_profile["relationships"][0]["conditioning"]["cells"].append(deepcopy(cell))
     elif name == "parent_count_total":
@@ -235,7 +248,7 @@ def test_conditioning_rejects_bad_bin_and_unpublished_child_contexts(minimal_pro
     relationship_data["conditioning"]["cells"][0] = {
         "parent_bin": {"lower": "0", "upper": "1"},
         "parent_count": 4,
-        "fan_out": {"mean": 1.5},
+        "fan_out": {"mean": 1.5, "contributing_parents": 4},
     }
     with pytest.raises(ValidationError):
         load_profile(minimal_profile, strict=True)
@@ -248,7 +261,7 @@ def test_conditioning_rejects_bad_bin_and_unpublished_child_contexts(minimal_pro
             {
                 "parent_value": "A",
                 "parent_count": 4,
-                "fan_out": {"mean": 1.5},
+                "fan_out": {"mean": 1.5, "contributing_parents": 4},
                 "child_values": [{"value": "x", "count": 6, "parent_count": 4}],
             }
         )

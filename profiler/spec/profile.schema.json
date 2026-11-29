@@ -261,6 +261,11 @@
           "title": "Mean",
           "type": "number"
         },
+        "contributing_parents": {
+          "minimum": 0,
+          "title": "Contributing Parents",
+          "type": "integer"
+        },
         "stddev": {
           "anyOf": [
             {
@@ -276,7 +281,8 @@
         }
       },
       "required": [
-        "mean"
+        "mean",
+        "contributing_parents"
       ],
       "title": "ConditionedFanOutStats",
       "type": "object"

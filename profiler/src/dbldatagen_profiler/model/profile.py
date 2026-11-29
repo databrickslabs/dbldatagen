@@ -879,6 +879,7 @@ class ConditionedFanOutStats(_SpecModel):
     """Privacy-safe fan-out moments for the parents in one conditioning cell."""
 
     mean: Annotated[float, Field(ge=0.0)]
+    contributing_parents: Count
     stddev: Annotated[float, Field(ge=0.0)] | None = None
 
 
@@ -1107,6 +1108,10 @@ def _check_conditioning_cell(
 ) -> None:
     if cell.parent_count < k:
         raise ValueError(f"relationship conditioning parent cell covers fewer than {k} rows")
+    if cell.fan_out.contributing_parents > cell.parent_count:
+        raise ValueError("relationship conditioning contributing parents exceed the parent cell count")
+    if cell.fan_out.stddev is not None and cell.fan_out.contributing_parents < k:
+        raise ValueError(f"relationship conditioning fan-out stddev requires at least {k} contributing parents")
     if cell.parent_value is not None:
         check_literals(parent, [cell.parent_value], "relationship conditioning")
         if cell.parent_value not in top_values:
