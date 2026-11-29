@@ -138,6 +138,21 @@ A profile contains:
 - `relationships`: foreign keys from child columns to parent columns, with coverage, confidence, and fan-out. Fan-out
   counts child rows for every parent key, including keys with none; child keys that match no parent are left out and
   show up in `coverage` instead.
+- The batch Spark engine verifies a bounded, name-led set of primary and unique-key candidates using exact non-null
+  uniqueness. It then verifies type-compatible, name-matched inclusion dependencies across tables. Only complete
+  inclusion dependencies are emitted; fan-out is omitted unless at least `privacy.min_value_count` parent keys support
+  it. Exact numeric, temporal, and string literals are suppressed on discovered key and foreign-key columns. Names
+  must tie the child column to the parent key or table (`customer_id` for `customers`, a shared `_sk` stem); bare
+  `id`/`key` columns never match across tables. At most 16 key candidates are checked per table.
+- `relationships[].conditioning`: for each discovered foreign key, the Spark engine scores up to 8 parent columns whose
+  values the parent already publishes (string `top_values` or integer histogram bins) and keeps the one that best
+  explains fan-out (share of fan-out variance explained) or a child categorical (child-weighted total-variation
+  distance), if either reaches 0.01. One grouped Spark aggregate per relationship computes every candidate. Each cell
+  covers at least `privacy.min_value_count` parents and always carries the mean fan-out; `contributing_parents` and
+  `stddev` are added only when at least `2 * min_value_count` parents in the cell have children and no single parent
+  holds more than half of the cell's children. Child values (up to 8 published child categoricals are scored) need
+  `min_value_count` child rows and distinct parents, must be published child `top_values`, and are kept for a cell only
+  when they cover at least 90% of its non-null children.
 - `dependencies`: the Spark engine computes Pearson correlation for at most 64 top-level numeric/temporal pairs in a
   separate aggregate: one additional Spark job per table when candidate pairs exist, with at most 128 expressions.
   Keeping those expressions out of the marginal aggregate prevents wide tables from exhausting the driver. Pairs are
