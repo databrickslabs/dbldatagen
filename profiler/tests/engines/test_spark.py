@@ -684,3 +684,67 @@ def test_profiles_multiple_tables(spark: SparkSession) -> None:
         {"first": spark.createDataFrame([(1,)], "id int"), "second": spark.createDataFrame([(2,)], "id int")}
     )
     assert [table.name for table in profile.tables] == ["first", "second"]
+
+
+def test_discovers_only_exact_keys_and_relationships_without_key_literals(spark: SparkSession) -> None:
+    profile = profile_tables(
+        {
+            "customers": spark.createDataFrame([(1,), (2,), (3,), (4,), (5,)], "customer_id long"),
+            "orders": spark.createDataFrame(
+                [(10, 1), (11, 1), (12, 2), (13, 3), (14, 5)], "order_id long, customer_id long"
+            ),
+            "order_items": spark.createDataFrame(
+                [(10, 1), (10, 2), (11, 1), (12, 1), (14, 1)], "order_id long, line_no int"
+            ),
+            "documented_false": spark.createDataFrame([(1,), (1,), (2,)], "view_id long"),
+            "wrong_type": spark.createDataFrame([("1",), ("2",)], "customer_id string"),
+        },
+        privacy=PrivacyPolicy(min_value_count=5),
+        detect_pii=False,
+    )
+    tables = {table.name: table for table in profile.tables}
+
+    assert tables["customers"].primary_key is not None
+    assert tables["customers"].primary_key.columns == ["customer_id"]
+    assert tables["orders"].primary_key is not None
+    assert tables["orders"].primary_key.columns == ["order_id"]
+    assert tables["order_items"].primary_key is not None
+    assert tables["order_items"].primary_key.columns == ["order_id", "line_no"]
+    assert tables["documented_false"].primary_key is None
+    assert tables["wrong_type"].primary_key is not None
+    assert tables["wrong_type"].primary_key.columns == ["customer_id"]
+
+    relationships = {
+        (relationship.child_table, tuple(relationship.child_columns), relationship.parent_table)
+        for relationship in profile.relationships or []
+    }
+    assert relationships == {
+        ("order_items", ("order_id",), "orders"),
+        ("orders", ("customer_id",), "customers"),
+    }
+    assert all(relationship.coverage == 1.0 for relationship in profile.relationships or [])
+    assert all(relationship.fan_out is not None for relationship in profile.relationships or [])
+
+    for table_name, column_name in (("customers", "customer_id"), ("orders", "order_id")):
+        column = next(column for column in tables[table_name].columns if column.name == column_name)
+        assert column.numeric is not None
+        assert column.numeric.min is None
+        assert column.numeric.max is None
+        assert column.numeric.quantiles is None
+        assert column.numeric.histogram is None
+
+
+def test_discovers_named_unique_keys_deterministically(spark: SparkSession) -> None:
+    frame = spark.createDataFrame(
+        [(1, "u1", "s1"), (2, "u2", "s2"), (3, "u3", "s3")], "id long, uuid string, session_token string"
+    )
+
+    profiles = [profile_dataframe("contacts", frame, detect_pii=False) for _ in range(2)]
+
+    assert profiles[0].tables[0].primary_key is not None
+    assert profiles[0].tables[0].primary_key.columns == ["id"]
+    assert [key.columns for key in profiles[0].tables[0].unique_keys or []] == [["session_token"], ["uuid"]]
+    normalized = [
+        profile.model_copy(update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}) for profile in profiles
+    ]
+    assert normalized[0].model_dump_json() == normalized[1].model_dump_json()

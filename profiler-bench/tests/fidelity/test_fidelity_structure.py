@@ -84,6 +84,16 @@ def _oracle(profile: Profile, truth: Manifest) -> Profile:
     return Profile.model_validate(data)
 
 
+def _without_keys(profile: Profile) -> Profile:
+    """Returns `profile` with no primary keys, unique keys, or relationships."""
+    data = profile.model_dump(mode="json")
+    for table in data["tables"]:
+        table["primary_key"] = None
+        table["unique_keys"] = None
+    data["relationships"] = None
+    return Profile.model_validate(data)
+
+
 @pytest.fixture(scope="module")
 def retail(spark: SparkSession) -> tuple[Profile, Manifest]:
     return _baseline("retail", spark)
@@ -95,7 +105,7 @@ def _category(score: StructureScore, table: str, name: str) -> StructureCategory
 
 def test_baseline_reports_missing_structure_as_not_recovered(retail: tuple[Profile, Manifest]) -> None:
     profile, truth = retail
-    score = score_structure(profile, truth)
+    score = score_structure(_without_keys(profile), truth)
     keys = _category(score, "orders", "keys")
     assert keys.recall == 0.0 and keys.precision is None
     assert {i.status for i in keys.items} == {"not recovered"}

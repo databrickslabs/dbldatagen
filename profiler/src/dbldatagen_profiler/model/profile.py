@@ -1067,7 +1067,7 @@ class Profile(_SpecModel):
                 )
         top_values = {entry.value for entry in (parent.string or StringStats()).top_values or []}
         histogram = parent.numeric.histogram if parent.numeric else None
-        published_bins = set(zip(histogram.edges, histogram.edges[1:], strict=True)) if histogram else set()
+        published_bins = set(zip(histogram.edges, histogram.edges[1:], strict=False)) if histogram else set()
         child_top_values = (
             {entry.value for entry in (child.string or StringStats()).top_values or []} if child else set()
         )

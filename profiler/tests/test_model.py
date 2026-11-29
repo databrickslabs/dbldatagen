@@ -279,6 +279,25 @@ def test_conditioning_rejects_bad_bin_and_unpublished_child_contexts(minimal_pro
         load_profile(suppressed, strict=True)
 
 
+def test_conditioning_accepts_published_histogram_bins(minimal_profile: dict[str, Any]) -> None:
+    test_relationship_conditioning_is_k_safe_and_references_published_values(minimal_profile)
+    minimal_profile["tables"][0]["columns"].append(
+        column(name="tier", numeric={"histogram": {"edges": ["1", "2", "3"], "counts": [2, 2]}})
+    )
+    conditioning = minimal_profile["relationships"][0]["conditioning"]
+    conditioning["parent_column"] = "tier"
+    conditioning["child_column"] = None
+    conditioning["cells"] = [
+        {"parent_bin": {"lower": "1", "upper": "2"}, "parent_count": 2, "fan_out": {"mean": 1.0}},
+        {"parent_bin": {"lower": "2", "upper": "3"}, "parent_count": 2, "fan_out": {"mean": 2.0}},
+    ]
+    assert load_profile(minimal_profile, strict=True).relationships is not None
+
+    conditioning["cells"][1]["parent_bin"] = {"lower": "1", "upper": "3"}
+    with pytest.raises(ValidationError):
+        load_profile(minimal_profile, strict=True)
+
+
 def test_old_profile_versions_still_load(minimal_profile: dict[str, Any]) -> None:
     for version in ("0.2.0", "0.3.0"):
         minimal_profile["spec_version"] = version
