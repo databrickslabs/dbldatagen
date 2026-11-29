@@ -11,7 +11,14 @@ from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 from dbldatagen_profiler.engines.spark import profile_tables
-from dbldatagen_profiler.model import Profile
+from dbldatagen_profiler.model import (
+    ConditionedFanOutStats,
+    ConditioningBin,
+    ConditioningCell,
+    Profile,
+    Relationship,
+    RelationshipConditioning,
+)
 from profiler_bench.catalog import DATASETS, load, materialize
 from profiler_bench.catalog.manifest import Column, Table
 from profiler_bench.fidelity import PrivacyScore, privacy, regex, score_privacy, stats
@@ -679,6 +686,119 @@ def test_conditioning_unpublished_value_fails_validation(real: dict[str, DataFra
     data["relationships"][0]["conditioning"]["cells"][0]["parent_value"] = "unpublished-country"
     with pytest.raises(ValidationError):
         Profile.model_validate(data)
+
+
+def _bin_conditioning_profile(
+    *,
+    edges: list[int],
+    generalized_outer_edges: bool,
+    parent_count: int,
+    k: int = 2,
+    first_bin: bool = False,
+) -> Profile:
+    """Minimal profile with one parent_bin conditioning cell on a histogram bin.
+
+    Attaches conditioning via `model_copy` so the guard can be tested independently of the feat-tip
+    `zip(..., strict=True)` histogram-bin check (fixed in rsi-0018).
+    """
+    lower, upper = (edges[0], edges[1]) if first_bin else (edges[-2], edges[-1])
+    encoded = [str(edge) for edge in edges]
+    bins = len(edges) - 1
+    counts = [parent_count] + [2] * (bins - 1) if first_bin else [2] * (bins - 1) + [parent_count]
+    base = Profile.model_validate(
+        {
+            "spec_version": "0.4.0",
+            "created_at": "2024-01-01T00:00:00Z",
+            "engine": {"name": "pyspark", "version": "4.0.0"},
+            "privacy": {"min_value_count": k},
+            "tables": [
+                {
+                    "name": "parent",
+                    "row_count": parent_count + 2,
+                    "columns": [
+                        {
+                            "name": "id",
+                            "logical_type": "int64",
+                            "source_type": "bigint",
+                            "nullable": False,
+                            "null_fraction": 0.0,
+                        },
+                        {
+                            "name": "bucket",
+                            "logical_type": "int64",
+                            "source_type": "bigint",
+                            "nullable": False,
+                            "null_fraction": 0.0,
+                            "numeric": {
+                                "histogram": {
+                                    "edges": encoded,
+                                    "counts": counts,
+                                    "generalized_outer_edges": generalized_outer_edges,
+                                }
+                            },
+                        },
+                    ],
+                    "primary_key": {"columns": ["id"], "confidence": 1.0},
+                },
+                {
+                    "name": "child",
+                    "row_count": parent_count,
+                    "columns": [
+                        {
+                            "name": "parent_id",
+                            "logical_type": "int64",
+                            "source_type": "bigint",
+                            "nullable": False,
+                            "null_fraction": 0.0,
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+    cell = ConditioningCell(
+        parent_bin=ConditioningBin(lower=str(lower), upper=str(upper)),
+        parent_count=parent_count,
+        fan_out=ConditionedFanOutStats(mean=1.0, contributing_parents=parent_count, stddev=0.0),
+    )
+    relationship = Relationship(
+        child_table="child",
+        child_columns=["parent_id"],
+        parent_table="parent",
+        parent_columns=["id"],
+        coverage=1.0,
+        conditioning=RelationshipConditioning(parent_column="bucket", cells=[cell]),
+    )
+    return base.model_copy(update={"relationships": [relationship]})
+
+
+def test_conditioning_histogram_bin_last_edge_and_missing_column(spark: SparkSession) -> None:
+    """Last-bin cells count the inclusive edge; generalized outer edges stay unbounded; missing columns fail closed."""
+    k = 2
+    # Exact last edge: value == upper must count in the last bin.
+    exact = _bin_conditioning_profile(edges=[0, 10, 20], generalized_outer_edges=False, parent_count=3, k=k)
+    parents = spark.createDataFrame([(i, 20 if i < 3 else 5) for i in range(5)], "id long, bucket long")
+    children = spark.createDataFrame([(i,) for i in range(3)], "parent_id long")
+    assert privacy._conditioning_k_violations(exact, {"parent": parents, "child": children}, k) == {}
+
+    # Generalized last edge lies above the data; unbounded-above counting still covers the cell.
+    generalized = _bin_conditioning_profile(edges=[0, 10, 30], generalized_outer_edges=True, parent_count=3, k=k)
+    wide = spark.createDataFrame([(i, 12 + i) for i in range(3)] + [(3, 5), (4, 5)], "id long, bucket long")
+    assert privacy._conditioning_k_violations(generalized, {"parent": wide, "child": children}, k) == {}
+
+    # A value past the published upper still counts when outer edges are generalized (no false under-count).
+    past = spark.createDataFrame([(0, 12), (1, 35), (2, 35), (3, 5), (4, 5)], "id long, bucket long")
+    assert privacy._conditioning_k_violations(generalized, {"parent": past, "child": children}, k) == {}
+
+    # Generalized first bin is unbounded below so values under the published lower edge still count.
+    first = _bin_conditioning_profile(
+        edges=[10, 20, 30], generalized_outer_edges=True, parent_count=3, k=k, first_bin=True
+    )
+    low = spark.createDataFrame([(0, -1), (1, 0), (2, 15), (3, 25), (4, 25)], "id long, bucket long")
+    assert privacy._conditioning_k_violations(first, {"parent": low, "child": children}, k) == {}
+
+    missing = privacy._conditioning_k_violations(exact, {"parent": parents.drop("bucket"), "child": children}, k)
+    assert missing and all("conditioning" in key for key in missing)
 
 
 def test_dcr_collects_full_synth_rows_before_projecting(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:

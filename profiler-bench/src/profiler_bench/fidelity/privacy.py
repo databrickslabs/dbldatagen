@@ -1800,82 +1800,164 @@ def _parents_in_conditioning_cell(
     parent: DataFrame,
     column: str,
     cell: ConditioningCell,
+    *,
+    first_edge: object | None,
     last_edge: object | None,
+    generalized_outer_edges: bool,
 ) -> DataFrame:
-    """Returns parent rows that fall in `cell` (exact value, or histogram bin with last-edge inclusivity)."""
+    """Returns parent rows that fall in `cell` (exact value, or histogram bin).
+
+    Last bins are upper-inclusive. When `generalized_outer_edges` is true, the published first/last edges lie
+    outside the data, so the first bin is unbounded below and the last bin unbounded above — otherwise a safe
+    outer-bin cell can under-count and fail the k audit.
+    """
     col = F.col(identifier(column))
     if cell.parent_value is not None:
         return parent.where(col == F.lit(cell.parent_value))
     assert cell.parent_bin is not None
     lower, upper = cell.parent_bin.lower, cell.parent_bin.upper
-    in_bin = (col >= F.lit(lower)) & (col < F.lit(upper))
-    if last_edge is not None and upper == last_edge:
-        in_bin = in_bin | (col == F.lit(upper))
+    if generalized_outer_edges and first_edge is not None and lower == first_edge:
+        in_bin = col < F.lit(upper)
+    elif generalized_outer_edges and last_edge is not None and upper == last_edge:
+        in_bin = col >= F.lit(lower)
+    else:
+        in_bin = (col >= F.lit(lower)) & (col < F.lit(upper))
+        if last_edge is not None and upper == last_edge:
+            in_bin = in_bin | (col == F.lit(upper))
     return parent.where(in_bin)
+
+
+def _conditioning_label(relationship: Relationship, index: int | None = None) -> str:
+    base = f"{relationship.child_table}{list(relationship.child_columns)}->" f"{relationship.parent_table}.conditioning"
+    return base if index is None else f"{base}[{index}]"
+
+
+def _conditioning_frames(
+    relationship: Relationship, real: Mapping[str, DataFrame]
+) -> tuple[DataFrame, DataFrame | None] | None:
+    """Returns `(parent, child)` frames for a conditioned relationship, or None when a required table/column is missing."""
+    conditioning = relationship.conditioning
+    assert conditioning is not None
+    parent_keys = list(relationship.parent_columns)
+    child_keys = list(relationship.child_columns)
+    needs_child = (
+        any(cell.fan_out.contributing_parents is not None or cell.child_values for cell in conditioning.cells)
+        or conditioning.child_column is not None
+    )
+    parent = real.get(relationship.parent_table)
+    if parent is None or conditioning.parent_column not in parent.columns:
+        return None
+    if any(name not in parent.columns for name in parent_keys):
+        return None
+    if not needs_child:
+        return parent, None
+    child = real.get(relationship.child_table)
+    needs_child_column = conditioning.child_column is not None and any(cell.child_values for cell in conditioning.cells)
+    if child is None or any(name not in child.columns for name in child_keys):
+        return None
+    if needs_child_column and conditioning.child_column not in child.columns:
+        return None
+    return parent, child
+
+
+def _conditioning_cell_rare(
+    cell: ConditioningCell,
+    *,
+    parent: DataFrame,
+    child: DataFrame | None,
+    parent_column: str,
+    child_column: str | None,
+    parent_keys: Sequence[str],
+    child_keys: Sequence[str],
+    first_edge: object | None,
+    last_edge: object | None,
+    generalized_outer_edges: bool,
+    k: int,
+) -> int:
+    """Returns how many k-supports fail for one conditioning cell against the real tables."""
+    rare = 0
+    parents_in_cell = _parents_in_conditioning_cell(
+        parent,
+        parent_column,
+        cell,
+        first_edge=first_edge,
+        last_edge=last_edge,
+        generalized_outer_edges=generalized_outer_edges,
+    )
+    if parents_in_cell.count() < k:
+        rare += 1
+    key_aliases = [f"__p{i}" for i in range(len(parent_keys))]
+    parents_keyed = parents_in_cell.select(
+        *(F.col(identifier(name)).alias(alias) for name, alias in zip(parent_keys, key_aliases, strict=True))
+    )
+    if cell.fan_out.contributing_parents is not None:
+        assert child is not None
+        child_keyed = child.select(
+            *(F.col(identifier(name)).alias(alias) for name, alias in zip(child_keys, key_aliases, strict=True))
+        ).dropna()
+        contributing = parents_keyed.join(child_keyed, key_aliases, "inner").select(*key_aliases).distinct()
+        if contributing.count() < k:
+            rare += 1
+    if cell.child_values:
+        assert child is not None and child_column is not None
+        child_frame = child.select(
+            *(F.col(identifier(name)).alias(alias) for name, alias in zip(child_keys, key_aliases, strict=True)),
+            F.col(identifier(child_column)).alias("__cv"),
+        )
+        joined = parents_keyed.join(child_frame, key_aliases, "inner")
+        for item in cell.child_values:
+            matched = joined.where(F.col("__cv") == F.lit(item.value))
+            if matched.count() < k:
+                rare += 1
+            if matched.select(*key_aliases).distinct().count() < k:
+                rare += 1
+    return rare
 
 
 def _conditioning_k_violations(profile: Profile, real: Mapping[str, DataFrame], k: int) -> dict[str, float]:
     """Counts conditioning cells whose real parent/child supports fall below `k`, per the model rules.
 
     Audits `parent_count`, optional `contributing_parents`, and each child value's row and distinct-parent counts
-    against the real tables. Declared sub-k cells are already rejected by profile validation.
+    against the real tables. Missing parent/child tables or columns fail closed. Declared sub-k cells are already
+    rejected by profile validation.
     """
     tables = {table.name: table for table in profile.tables}
     violations: dict[str, float] = {}
     for relationship in profile.relationships or []:
         conditioning = relationship.conditioning
-        if conditioning is None or relationship.parent_table not in real:
+        if conditioning is None:
             continue
-        parent = real[relationship.parent_table]
-        child = real.get(relationship.child_table)
-        parent_column = conditioning.parent_column
-        if parent_column not in parent.columns:
+        frames = _conditioning_frames(relationship, real)
+        if frames is None:
+            violations[_conditioning_label(relationship)] = 1.0
             continue
+        parent, child = frames
         parent_profile = tables.get(relationship.parent_table)
         column_profile = (
-            next((c for c in parent_profile.columns if c.name == parent_column), None) if parent_profile else None
+            next((c for c in parent_profile.columns if c.name == conditioning.parent_column), None)
+            if parent_profile
+            else None
         )
         histogram = column_profile.numeric.histogram if column_profile and column_profile.numeric else None
+        first_edge = histogram.edges[0] if histogram and histogram.edges else None
         last_edge = histogram.edges[-1] if histogram and histogram.edges else None
-        parent_keys = list(relationship.parent_columns)
-        child_keys = list(relationship.child_columns)
+        generalized = bool(histogram.generalized_outer_edges) if histogram else False
         for index, cell in enumerate(conditioning.cells):
-            rare = 0
-            parents_in_cell = _parents_in_conditioning_cell(parent, parent_column, cell, last_edge)
-            if parents_in_cell.count() < k:
-                rare += 1
-            key_aliases = [f"__p{i}" for i in range(len(parent_keys))]
-            parents_keyed = parents_in_cell.select(
-                *(F.col(identifier(name)).alias(alias) for name, alias in zip(parent_keys, key_aliases, strict=True))
+            rare = _conditioning_cell_rare(
+                cell,
+                parent=parent,
+                child=child,
+                parent_column=conditioning.parent_column,
+                child_column=conditioning.child_column,
+                parent_keys=list(relationship.parent_columns),
+                child_keys=list(relationship.child_columns),
+                first_edge=first_edge,
+                last_edge=last_edge,
+                generalized_outer_edges=generalized,
+                k=k,
             )
-            if cell.fan_out.contributing_parents is not None and child is not None:
-                child_keyed = child.select(
-                    *(F.col(identifier(name)).alias(alias) for name, alias in zip(child_keys, key_aliases, strict=True))
-                ).dropna()
-                contributing = parents_keyed.join(child_keyed, key_aliases, "inner").select(*key_aliases).distinct()
-                if contributing.count() < k:
-                    rare += 1
-            if cell.child_values and child is not None and conditioning.child_column in child.columns:
-                child_frame = child.select(
-                    *(
-                        F.col(identifier(name)).alias(alias)
-                        for name, alias in zip(child_keys, key_aliases, strict=True)
-                    ),
-                    F.col(identifier(conditioning.child_column)).alias("__cv"),
-                )
-                joined = parents_keyed.join(child_frame, key_aliases, "inner")
-                for item in cell.child_values:
-                    matched = joined.where(F.col("__cv") == F.lit(item.value))
-                    if matched.count() < k:
-                        rare += 1
-                    if matched.select(*key_aliases).distinct().count() < k:
-                        rare += 1
             if rare:
-                label = (
-                    f"{relationship.child_table}{list(relationship.child_columns)}->"
-                    f"{relationship.parent_table}.conditioning[{index}]"
-                )
-                violations[label] = float(rare)
+                violations[_conditioning_label(relationship, index)] = float(rare)
     return violations
 
 
