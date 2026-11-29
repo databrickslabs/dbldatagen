@@ -77,7 +77,10 @@ With an interval trigger the command runs until interrupted and rewrites `profil
 The streaming engine requires pyspark 3.5 or later (for Spark's `hll_sketch_agg`); `StreamingProfiler` and
 `dbldatagen-profile stream` fail with a clear error on older versions. The batch engine still supports pyspark 3.4.1.
 Quantiles and cross-column dependencies are batch-only because streaming checkpoints do not retain mergeable
-percentile sketches or cross-column moments.
+percentile sketches or cross-column moments. Discovered primary and unique keys, relationships (with fan-out and
+`conditioning`), and the literal suppression on key and foreign-key columns are also batch-only: the streaming engine
+does no key or foreign-key discovery, so its key columns keep min/max literals. Streaming parity for these fields is
+follow-up P3.1b.
 
 A snapshot equals the batch profile of the same rows on these statistics: row count, null fraction, nested
 `value_count`, numeric and temporal min/max (lossless for decimal and int64), string and collection length
