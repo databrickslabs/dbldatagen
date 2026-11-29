@@ -669,13 +669,14 @@ def _apply_conditioned_child(
     rng: np.random.Generator,
     report: ReportBuilder,
 ) -> None:
+    """Apply child conditioning while preserving enumerations; range/comparison constraints remain audit-only."""
     conditioning = relationship.conditioning
     if conditioning is None or conditioning.child_column is None:
         return
     child_name = conditioning.child_column
     child_column = next(column for column in table.columns if column.name == child_name)
-    enumerations = [
-        constraint
+    enumeration_values = [
+        {_literal(item, child_column) for item in constraint.values}
         for constraint in table.check_constraints or []
         if isinstance(constraint, EnumerationConstraint) and constraint.column == child_name
     ]
@@ -694,10 +695,7 @@ def _apply_conditioned_child(
         values = [
             value
             for value in cell.child_values
-            if all(
-                _literal(value.value, child_column) in {_literal(item, child_column) for item in constraint.values}
-                for constraint in enumerations
-            )
+            if all(_literal(value.value, child_column) in allowed for allowed in enumeration_values)
         ]
         if not values:
             continue

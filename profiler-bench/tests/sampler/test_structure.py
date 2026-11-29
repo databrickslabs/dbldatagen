@@ -246,9 +246,7 @@ def test_conditioning_unmatched_fallback_is_deterministic_and_preserves_child_nu
 
 
 def test_unmatched_conditioning_without_global_fanout_uses_average_weight() -> None:
-    cell = ConditioningCell(
-        parent_value="A", parent_count=10, fan_out=ConditionedFanOutStats(mean=0, contributing_parents=0)
-    )
+    cell = ConditioningCell(parent_value="A", parent_count=10, fan_out=ConditionedFanOutStats(mean=0))
     relationship = Relationship(
         child_table="child",
         child_columns=["parent_id"],
@@ -268,9 +266,7 @@ def test_unmatched_conditioning_without_global_fanout_uses_average_weight() -> N
 
 
 def test_negative_global_fanout_fallback_draw_is_clipped() -> None:
-    cell = ConditioningCell(
-        parent_value="A", parent_count=10, fan_out=ConditionedFanOutStats(mean=1, contributing_parents=1)
-    )
+    cell = ConditioningCell(parent_value="A", parent_count=10, fan_out=ConditionedFanOutStats(mean=1))
     relationship = Relationship(
         child_table="child",
         child_columns=["parent_id"],
