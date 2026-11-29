@@ -1,4 +1,6 @@
 import json
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -7,6 +9,17 @@ import pytest
 
 SPEC_DIR = Path(__file__).resolve().parents[1] / "spec"
 EXAMPLES = sorted((SPEC_DIR / "examples").glob("*.json"))
+
+
+@pytest.fixture
+def local_tmp_path() -> Path:
+    """Returns a driver-local path for tests that require POSIX permissions."""
+    local_disk = Path("/local_disk0")
+    path = Path(tempfile.mkdtemp(prefix="profiler-test-", dir=local_disk if local_disk.is_dir() else None))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 @pytest.fixture

@@ -684,7 +684,10 @@ def _finite_float(value: object) -> float | None:
     if value is None:
         return None
     result = float(str(value))
-    return result if isfinite(result) else None
+    # Distributed floating aggregates can differ in the final machine digits as
+    # partition results arrive in a different order. Canonicalize beyond Spark's
+    # meaningful precision so repeated profiles serialize byte-identically.
+    return float(f"{result:.12g}") if isfinite(result) else None
 
 
 def _length_stats(values: Mapping[str, Any], prefix: str, *, include_stddev: bool) -> LengthStats:

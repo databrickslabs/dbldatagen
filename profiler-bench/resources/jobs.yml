@@ -1,8 +1,27 @@
 resources:
+  clusters:
+    profiler_cluster:
+      cluster_name: dbldatagen-profiler-${bundle.target}
+      spark_version: 18.x-scala2.13
+      node_type_id: Standard_E16ds_v5
+      driver_node_type_id: Standard_E16ds_v5
+      data_security_mode: SINGLE_USER
+      autoscale:
+        min_workers: ${var.worker_count}
+        max_workers: ${var.worker_count}
+      policy_id: ${var.policy_id}
+      autotermination_minutes: 30
+      spark_conf:
+        spark.sql.shuffle.partitions: "128"
+      azure_attributes:
+        availability: SPOT_WITH_FALLBACK_AZURE
+        first_on_demand: 1
+        spot_bid_max_price: -1
   jobs:
     benchmark:
       name: dbldatagen-profiler-benchmark-${bundle.target}
       timeout_seconds: 10800
+      max_concurrent_runs: 1
       parameters:
         - {name: experiment_id, default: smoke}
         - {name: baseline_profiler_wheel, default: ""}
@@ -13,24 +32,13 @@ resources:
         - {name: suite, default: synthetic}
         - {name: tier, default: xs}
         - {name: seeds, default: "0"}
-      job_clusters:
-        - job_cluster_key: benchmark_cluster
-          new_cluster: &regular_cluster
-            spark_version: 18.x-scala2.13
-            node_type_id: Standard_E16ds_v5
-            driver_node_type_id: Standard_E16ds_v5
-            num_workers: ${var.worker_count}
-            policy_id: ${var.policy_id}
-            spark_conf:
-              spark.sql.shuffle.partitions: "128"
-            azure_attributes:
-              availability: SPOT_WITH_FALLBACK_AZURE
-              first_on_demand: 1
-              spot_bid_max_price: 100
       tasks:
         - task_key: baseline
-          job_cluster_key: benchmark_cluster
+          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
+          libraries:
+            - whl: ${var.harness_wheel}
+            - whl: ${var.baseline_profiler_wheel}
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/task.py
             parameters:
@@ -46,8 +54,11 @@ resources:
               - --seeds={{job.parameters.seeds}}
         - task_key: candidate
           depends_on: [{task_key: baseline}]
-          job_cluster_key: benchmark_cluster
+          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
+          libraries:
+            - whl: ${var.harness_wheel}
+            - whl: ${var.candidate_profiler_wheel}
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/task.py
             parameters:
@@ -63,8 +74,10 @@ resources:
               - --seeds={{job.parameters.seeds}}
         - task_key: evaluate
           depends_on: [{task_key: candidate}]
-          job_cluster_key: benchmark_cluster
+          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
+          libraries:
+            - whl: ${var.harness_wheel}
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/task.py
             parameters:
@@ -78,17 +91,30 @@ resources:
       parameters:
         - {name: profiler_wheel, default: ""}
         - {name: harness_wheel, default: ""}
-      job_clusters:
-        - job_cluster_key: test_cluster
-          new_cluster: *regular_cluster
       tasks:
-        - task_key: pytest
-          job_cluster_key: test_cluster
+        - task_key: pytest_profiler
+          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
+          libraries: &test_libraries
+            - whl: ${var.candidate_profiler_wheel}
+            - whl: ${var.harness_wheel}
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
               - --profiler-wheel={{job.parameters.profiler_wheel}}
               - --harness-wheel={{job.parameters.harness_wheel}}
               - --repo-root=${workspace.file_path}
+              - --package=profiler
+        - task_key: pytest_bench
+          depends_on: [{task_key: pytest_profiler}]
+          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          timeout_seconds: 3600
+          libraries: *test_libraries
+          spark_python_task:
+            python_file: ../src/profiler_bench/databricks/test_task.py
+            parameters:
+              - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --harness-wheel={{job.parameters.harness_wheel}}
+              - --repo-root=${workspace.file_path}
+              - --package=profiler-bench
 

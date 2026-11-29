@@ -425,16 +425,19 @@ The reference sampler is designed for benchmark tiers up to `s` (about 100,000 r
 ## RSI runner and evaluator
 
 `profiler_bench.runner` compares a frozen **baseline** profiler build with a **candidate** build under a frozen
-harness. Official runs use the Databricks Asset Bundle in this directory. Both jobs use DBR 18 LTS on a regular
-Azure job cluster with `Standard_E16ds_v5` driver and workers, Job Compute policy, spot with fallback, and 128
-shuffle partitions. `worker_count` is a bundle variable and defaults to **2**.
+harness. Official runs use the Databricks Asset Bundle in this directory. Both jobs share one bundle-managed
+all-purpose cluster running DBR 18 LTS with `Standard_E16ds_v5` driver and workers, Power User Compute policy,
+spot with fallback, 128 shuffle partitions, and 30-minute auto-termination. `worker_count` is a bundle variable
+and defaults to **2** (the autoscale minimum and maximum are both pinned to it).
 
-The `benchmark` job has sequential baseline, candidate, and evaluation tasks on one job cluster. Each build task
-installs its own profiler wheel plus the immutable harness wheel, then loops through datasets, speed samples, and
+The `benchmark` job has sequential baseline, candidate, and evaluation tasks and permits only one concurrent run.
+Each task installs wheels in its task-scoped environment, preventing build collisions or cross-run leakage. Each
+build task installs its own profiler wheel plus the immutable harness wheel, clears cached tables and temporary
+views at task boundaries, then loops through datasets, speed samples, and
 paired fidelity seeds in process on the cluster's active Spark session. Session timezone, ANSI mode, and Arrow are
 set explicitly and recorded in `run.json`. Progress is logged for every dataset, sample, and seed. Results are
 written atomically under `/Volumes/gh_workspace_001/profiler_bench/runs/<experiment_id>/`. The `tests` job installs
-the branch wheels and runs `pytest profiler/tests profiler-bench/tests` on the same cluster shape. Each task has a
+the branch wheels per task and runs `pytest profiler/tests profiler-bench/tests` on the same cluster. Each task has a
 60-minute timeout and each job has a hard cap.
 
 The local launcher only builds and uploads wheels, deploys the bundle, starts a bundle run, prints its Jobs URL,

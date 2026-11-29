@@ -11,21 +11,13 @@ import hashlib
 import json
 import os
 import resource
-import subprocess
-import sys
+import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-
-def _install(*wheels: str) -> None:
-    paths = [wheel for wheel in wheels if wheel]
-    if not paths:
-        raise ValueError("wheel paths are required")
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-deps", "--force-reinstall", *paths],
-        check=True,
-    )
+import pyarrow.parquet as pq
 
 
 def _sha256(path: str) -> str:
@@ -59,6 +51,16 @@ def _spark() -> Any:
     from pyspark.sql import SparkSession
 
     return SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+
+
+def _clear_session(spark: Any) -> None:
+    for query in spark.streams.active:
+        query.stop()
+    spark.streams.resetTerminated()
+    spark.catalog.clearCache()
+    for table in spark.catalog.listTables():
+        if table.isTemporary:
+            spark.catalog.dropTempView(table.name)
 
 
 def _datasets(suite: str, selected: str) -> list[str]:
@@ -118,18 +120,25 @@ def _stage_real(dataset: str, tier: str, spark: Any, cache: Path) -> None:
     spec = REAL_DATASETS[dataset]
     full = instance_dir(spec, "full", cache)
     if not (full / "meta.json").is_file():
-        tables = {}
-        for table in spec.tables:
-            print(f"phase=real-read dataset={dataset} table={table.name}", flush=True)
-            tables[table.name] = spark.table(table.source).toArrow()
-        _write(full, tables, spec.manifest("full", tables))
+        scratch = Path(tempfile.mkdtemp(prefix="real-export-", dir=cache))
+        try:
+            tables = {}
+            for table in spec.tables:
+                print(f"phase=real-read dataset={dataset} table={table.name}", flush=True)
+                target = scratch / table.name
+                # UC Arrow collection can hang through SocketAuthServer. Spark writes
+                # driver-local parquet and pyarrow reads those files without a socket collect.
+                spark.table(table.source).write.mode("overwrite").parquet(str(target.resolve()))
+                tables[table.name] = pq.read_table(target)
+            _write(full, tables, spec.manifest("full", tables))
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
     for part in ("profiled", "ceiling", "holdout"):
         print(f"phase=real-split dataset={dataset} part={part} tier={tier}", flush=True)
         materialize_part(spec, tier, part, cache)
 
 
 def _run_build(args: argparse.Namespace) -> int:
-    _install(args.harness_wheel, args.profiler_wheel)
     import dbldatagen_profiler
     import profiler_bench
     from profiler_bench.databricks.environment import fingerprint
@@ -142,7 +151,6 @@ def _run_build(args: argparse.Namespace) -> int:
     spark = _spark()
     environment = fingerprint(spark)
     policy = load_policy(DEFAULT_POLICY)
-    policy.pop("fidelity_parallelism", None)
     policy.pop("spark", None)
     policy["fidelity_tier"] = args.tier
     seeds = [int(seed) for seed in args.seeds.split(",") if seed != ""]
@@ -150,7 +158,7 @@ def _run_build(args: argparse.Namespace) -> int:
     datasets = _datasets(args.suite, args.datasets)
     root = experiment_root(args.experiment_id)
     samples = root / "samples"
-    cache = Path("/local_disk0/profiler-bench") / args.experiment_id
+    cache = root / "cache"
     cache.mkdir(parents=True, exist_ok=True)
     os.environ["PROFILER_BENCH_CACHE"] = str(cache)
     harness = identify_harness(policy=policy)
@@ -259,7 +267,6 @@ def _run_build(args: argparse.Namespace) -> int:
 
 
 def _evaluate(args: argparse.Namespace) -> int:
-    _install(args.harness_wheel)
     from profiler_bench.databricks.io import experiment_root
     from profiler_bench.evaluate.evaluate import evaluate_experiment
 
@@ -272,9 +279,16 @@ def _evaluate(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    return _run_build(args) if args.command == "run-build" else _evaluate(args)
+    spark = _spark()
+    _clear_session(spark)
+    try:
+        return _run_build(args) if args.command == "run-build" else _evaluate(args)
+    finally:
+        _clear_session(spark)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    exit_code = main()
+    if exit_code:
+        raise RuntimeError(f"bundle task failed with exit code {exit_code}")
 

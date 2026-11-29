@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -413,7 +412,7 @@ def test_speed_never_overlaps_fidelity(
     setup: dict[str, Path], speed_log: list[dict[str, Any]], fidelity_log: list[dict[str, Any]]
 ) -> None:
     _run(setup, "overlap")
-    assert len(fidelity_log) == 2 * len(DATASETS)
+    assert len(fidelity_log) == 2 * 2 * len(DATASETS)
     assert max(entry["end"] for entry in speed_log) <= min(entry["start"] for entry in fidelity_log)
     ordered = sorted(speed_log, key=lambda entry: entry["start"])
     assert all(a["end"] <= b["start"] for a, b in itertools.pairwise(ordered))
@@ -519,7 +518,7 @@ def test_policy_change_misses_cache(
 ) -> None:
     _run(setup, "first")
     policy = json.loads(setup["policy"].read_text())
-    policy["spark"]["configs"]["spark.driver.memory"] = "4g"
+    policy["dataset_seed"] += 1
     changed = tmp_path / "changed-policy.json"
     changed.write_text(json.dumps(policy))
     assert _run(setup, "changed", policy_path=changed)["baseline_cached"] is False

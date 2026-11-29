@@ -62,7 +62,14 @@ from pyspark.sql import DataFrame, SparkSession
 from profiler_bench.catalog.hashing import table_hash
 from profiler_bench.catalog.manifest import Column, ForeignKey, Manifest, Privacy, Table
 from profiler_bench.catalog.registry import TIER_FILES, spark_type
-from profiler_bench.catalog.store import META_FILE, Materialized, is_intact, read_instance, write_instance
+from profiler_bench.catalog.store import (
+    META_FILE,
+    Materialized,
+    is_intact,
+    read_instance,
+    spark_fs_path,
+    write_instance,
+)
 
 
 REAL_TIERS = ("s", "full")
@@ -363,7 +370,9 @@ def load_part(
 ) -> dict[str, DataFrame]:
     """Returns the tables of one benchmark part as Spark DataFrames, materializing it first if needed."""
     instance = materialize_part(dataset, tier, part, root, check_hash)
-    return {t.name: spark.read.parquet(str(instance.table_path(t.name))) for t in instance.manifest.tables}
+    return {
+        t.name: spark.read.parquet(spark_fs_path(instance.table_path(t.name))) for t in instance.manifest.tables
+    }
 
 
 def split(dataset: RealDataset, tables: Mapping[str, pa.Table]) -> dict[str, dict[str, pa.Table]]:

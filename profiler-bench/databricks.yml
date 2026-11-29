@@ -13,8 +13,17 @@ variables:
     description: Number of Standard_E16ds_v5 workers used by benchmark and test jobs.
     default: 2
   policy_id:
-    description: Azure Job Compute policy.
-    default: 000AEF15D6527E3D
+    description: Azure Power User Compute policy for the all-purpose cluster.
+    default: 000F06E7284B9CB9
+  baseline_profiler_wheel:
+    description: Baseline profiler wheel installed on the benchmark cluster.
+    default: /Volumes/gh_workspace_001/profiler_bench/wheels/unset/baseline.whl
+  candidate_profiler_wheel:
+    description: Candidate profiler wheel installed on the benchmark and test clusters.
+    default: /Volumes/gh_workspace_001/profiler_bench/wheels/unset/candidate.whl
+  harness_wheel:
+    description: Immutable benchmark harness wheel installed on both clusters.
+    default: /Volumes/gh_workspace_001/profiler_bench/wheels/unset/harness.whl
 
 targets:
   gh-workspace-001:

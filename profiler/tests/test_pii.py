@@ -129,16 +129,16 @@ def test_unknown_evidence_method_is_rejected(minimal_profile: dict[str, Any], st
         jsonschema.validate(minimal_profile, profile_json_schema())
 
 
-def test_key_file_requires_32_bytes(tmp_path: Path) -> None:
-    path = tmp_path / "key"
+def test_key_file_requires_32_bytes(local_tmp_path: Path) -> None:
+    path = local_tmp_path / "key"
     path.write_bytes(b"short")
     path.chmod(0o600)
     with pytest.raises(ValueError, match="at least 32 bytes"):
         _read_key(path, allow_insecure=False)
 
 
-def test_key_file_rejects_group_or_other_permissions_without_override(tmp_path: Path) -> None:
-    path = tmp_path / "key"
+def test_key_file_rejects_group_or_other_permissions_without_override(local_tmp_path: Path) -> None:
+    path = local_tmp_path / "key"
     key = b"k" * 32
     path.write_bytes(key)
     path.chmod(0o644)

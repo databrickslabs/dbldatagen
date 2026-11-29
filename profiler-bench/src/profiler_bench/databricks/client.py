@@ -53,9 +53,10 @@ def _upload(local: Path, remote: str) -> str:
     return remote
 
 
-def deploy(bundle_root: Path) -> None:
-    _run([CLI, "bundle", "validate", "-t", TARGET, "--profile", PROFILE], cwd=bundle_root)
-    _run([CLI, "bundle", "deploy", "-t", TARGET, "--profile", PROFILE], cwd=bundle_root)
+def deploy(bundle_root: Path, variables: dict[str, str]) -> None:
+    flags = [flag for name, value in variables.items() for flag in ("--var", f"{name}={value}")]
+    _run([CLI, "bundle", "validate", "-t", TARGET, "--profile", PROFILE, *flags], cwd=bundle_root)
+    _run([CLI, "bundle", "deploy", "-t", TARGET, "--profile", PROFILE, *flags], cwd=bundle_root)
 
 
 def start(bundle_root: Path, job: str, parameters: dict[str, str]) -> int:
@@ -65,15 +66,14 @@ def start(bundle_root: Path, job: str, parameters: dict[str, str]) -> int:
         cwd=bundle_root, env=_environment(), check=True, capture_output=True, text=True,
     )
     output = completed.stdout + completed.stderr
+    url_match = re.search(r"Run URL:\s*(https?://\S+)", output)
     match = re.search(r"/runs?/(\d+)", output)
     if match is None:
         raise RuntimeError(f"bundle run did not report a run id: {output}")
     run_id = int(match.group(1))
-    auth = _run([CLI, "auth", "env", "--profile", PROFILE, "--output", "json"], output=True)
-    assert auth is not None
-    host = auth["env"]["DATABRICKS_HOST"]
     print(output.strip(), flush=True)
-    print(f"run_url={host}/#job//run/{run_id}", flush=True)
+    if url_match is not None:
+        print(f"run_url={url_match.group(1)}", flush=True)
     return run_id
 
 
@@ -134,7 +134,14 @@ def main() -> int:
         baseline_profiler = _upload(baseline["profiler"], f"{remote_root}/baseline/{baseline['profiler'].name}")
         candidate_profiler = _upload(candidate["profiler"], f"{remote_root}/candidate/{candidate['profiler'].name}")
         harness = _upload(baseline["harness"], f"{remote_root}/harness/{baseline['harness'].name}")
-        deploy(bundle_root)
+        deploy(
+            bundle_root,
+            {
+                "baseline_profiler_wheel": baseline_profiler,
+                "candidate_profiler_wheel": candidate_profiler,
+                "harness_wheel": harness,
+            },
+        )
         parameters = (
             {"profiler_wheel": candidate_profiler, "harness_wheel": harness}
             if args.job == "tests"

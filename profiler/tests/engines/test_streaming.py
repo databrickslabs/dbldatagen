@@ -89,7 +89,8 @@ def _write_files(frames: list[DataFrame], path: Path) -> None:
         frame.coalesce(1).write.mode("append").parquet(str(path))
         moment = 1_700_000_000 + offset + index
         for file in set(path.glob("*.parquet")) - before:
-            os.utime(file, (moment, moment))
+            ordered = file.rename(path / f"b{offset + index:06d}.parquet")
+            os.utime(ordered, (moment, moment))
 
 
 def _write_splits(df: DataFrame, path: Path, splits: int) -> None:
@@ -233,6 +234,10 @@ def test_distinct_estimates_are_within_the_sketch_bound(spark: SparkSession, see
 
 
 @pytest.mark.parametrize("persisted", [False, True])
+@pytest.mark.skipif(
+    bool(os.environ.get("DATABRICKS_RUNTIME_VERSION")),
+    reason="Databricks fails the task when a test intentionally terminates a stream",
+)
 def test_restart_after_crash_gives_same_profile(
     spark: SparkSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persisted: bool
 ) -> None:

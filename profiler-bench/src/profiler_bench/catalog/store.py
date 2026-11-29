@@ -62,6 +62,14 @@ def cache_dir() -> Path:
     return Path(os.environ.get(CACHE_ENV, DEFAULT_CACHE))
 
 
+def spark_fs_path(path: Path | str) -> str:
+    """Returns a local-file URI so Databricks Spark does not resolve the path in DBFS."""
+    resolved = Path(path).resolve()
+    if resolved.is_relative_to("/Volumes"):
+        return str(resolved)
+    return resolved.as_uri()
+
+
 def get(name: str) -> Dataset:
     """Returns the catalog entry called `name`.
 
@@ -212,4 +220,6 @@ def load(
     if session is None:
         raise RuntimeError("load needs a SparkSession")
     instance = materialize(name, tier, seed, check_hash=check_hash, sample_seed=sample_seed)
-    return {t.name: session.read.parquet(str(instance.table_path(t.name))) for t in instance.manifest.tables}
+    return {
+        t.name: session.read.parquet(spark_fs_path(instance.table_path(t.name))) for t in instance.manifest.tables
+    }

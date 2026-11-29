@@ -1355,11 +1355,13 @@ def test_non_pii_profile_stats_are_identical_after_substitution(spark: SparkSess
     assert before.numeric.stddev == pytest.approx(after.numeric.stddev)
 
 
-def test_cli_detect_and_substitute_end_to_end(spark: SparkSession, tmp_path: Path) -> None:
+def test_cli_detect_and_substitute_end_to_end(
+    spark: SparkSession, tmp_path: Path, local_tmp_path: Path
+) -> None:
     source = tmp_path / "source"
     semantic_path = tmp_path / "semantic.json"
     profile_path = tmp_path / "profile.json"
-    key_path = tmp_path / "key.bin"
+    key_path = local_tmp_path / "key.bin"
     policy_path = tmp_path / "policy.json"
     output = tmp_path / "output"
     frame = spark.createDataFrame([("a@example.com",), ("b@example.com",)], "email string")
@@ -2016,10 +2018,10 @@ def test_perturb_profile_time_behaves_like_keep(spark: SparkSession) -> None:
         )
 
 
-def test_cli_perturb_end_to_end(spark: SparkSession, tmp_path: Path) -> None:
+def test_cli_perturb_end_to_end(spark: SparkSession, tmp_path: Path, local_tmp_path: Path) -> None:
     source = tmp_path / "source"
     profile_path = tmp_path / "profile.json"
-    key_path = tmp_path / "key.bin"
+    key_path = local_tmp_path / "key.bin"
     policy_path = tmp_path / "policy.json"
     output = tmp_path / "output"
     frame = spark.createDataFrame([(1, 10.0), (2, 20.0)], "id int, score double")

@@ -40,7 +40,9 @@ def _wide_varied_frame(spark: SparkSession) -> DataFrame:
                 f"IF({null}, NULL, CAST((id + {index}) % 4 AS INT)) AS category{index}_id",
             ]
         )
-    return spark.range(100).selectExpr(*expressions)
+    # Pin the test topology so floating aggregate merge order is comparable
+    # across local Spark and large multi-node Databricks clusters.
+    return spark.range(100, numPartitions=2).selectExpr(*expressions)
 
 
 def _exact_aggregate_statistics(table: TableProfile) -> dict[str, object]:

@@ -28,7 +28,6 @@ def test_run_fails_up_front_without_frozen_targets(tmp_path: Path) -> None:
                 "targets": {"numeric": {"T_d": None, "provenance": "unset"}},
                 "data_volume": {"control_noise_width": {}},
                 "dataset_seed": 0,
-                "spark": {"master": "local[1]", "configs": {"spark.ui.enabled": "false"}},
                 "not_measured": [],
             }
         )
@@ -180,7 +179,6 @@ def test_nstar_on_fake_scorer_curve(tmp_path: Path) -> None:
                 "data_volume": {"control_noise_width": {"numeric": 0.0}},
                 "accuracy": {"max_dataset_regression": 0.05},
                 "dataset_seed": 0,
-                "spark": {"master": "local[1]", "configs": {"spark.ui.enabled": "false"}},
                 "not_measured": [],
             }
         )
@@ -264,15 +262,6 @@ def test_data_volume_xs_smoke(tmp_path: Path, catalog_cache: Path) -> None:
                 "data_volume": {"control_noise_width": {"numeric": 0.05, "retail": 0.05}},
                 "accuracy": {"max_dataset_regression": 0.05},
                 "dataset_seed": 0,
-                "spark": {
-                    "master": "local[2]",
-                    "configs": {
-                        "spark.sql.shuffle.partitions": "2",
-                        "spark.sql.session.timeZone": "UTC",
-                        "spark.ui.enabled": "false",
-                        "spark.driver.memory": "2g",
-                    },
-                },
                 "not_measured": [],
             }
         )
