@@ -20,20 +20,11 @@
     "max_rss_regression_abs_mib": 64.0
   },
   "privacy": {"hard_guard": true},
-  "spark": {
-    "master": "local[2]",
-    "configs": {
-      "spark.sql.shuffle.partitions": "2",
-      "spark.sql.session.timeZone": "UTC",
-      "spark.ui.enabled": "false",
-      "spark.driver.memory": "2g"
-    }
-  },
   "not_measured": [
     "Spark executor / JVM heap and RSS (driver process RSS only)",
     "GPU / accelerator time",
     "network and disk IO bytes",
-    "cluster-scale Spark (local[*] only)",
+    "executor / JVM heap and RSS",
     "end-to-end dbldatagen generation from the profile"
   ]
 }

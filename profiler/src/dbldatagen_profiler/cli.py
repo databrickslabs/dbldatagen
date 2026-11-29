@@ -136,12 +136,8 @@ def _profile(args: argparse.Namespace) -> int:
         SparkSession = import_module("pyspark.sql").SparkSession
         profile_tables = import_module("dbldatagen_profiler.engines.spark").profile_tables
         load_policy = import_module("dbldatagen_profiler.pii").load_policy
-        spark = (
-            SparkSession.builder.master("local[*]")
-            .appName("dbldatagen-profiler")
-            .config("spark.sql.session.timeZone", "UTC")
-            .getOrCreate()
-        )
+        spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+        spark.conf.set("spark.sql.session.timeZone", "UTC")
         tables = {name: spark.read.format(args.format).load(path) for name, path in inputs.items()}
         pii_policy = load_policy(args.policy) if args.policy else None
         profile = profile_tables(tables, pii_policy=pii_policy)
@@ -194,18 +190,14 @@ def _write_snapshot(profile: Profile, args: argparse.Namespace) -> None:
 
 
 def _spark_inputs(args: argparse.Namespace) -> tuple[object, dict[str, object]]:
-    """Creates a local UTC Spark session and reads CLI table arguments."""
+    """Uses the active Spark session, with an untuned fallback for local users."""
     parsed = [_parse_table(value) for value in args.table]
     inputs = dict(parsed)
     if len(inputs) != len(parsed):
         raise ValueError("duplicate table name")
     SparkSession = import_module("pyspark.sql").SparkSession
-    spark = (
-        SparkSession.builder.master("local[*]")
-        .appName("dbldatagen-profiler")
-        .config("spark.sql.session.timeZone", "UTC")
-        .getOrCreate()
-    )
+    spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
     return spark, {name: spark.read.format(args.format).load(path) for name, path in inputs.items()}
 
 

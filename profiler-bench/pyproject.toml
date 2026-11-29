@@ -28,6 +28,9 @@ dependencies = [
     "scikit-learn>=1.4.2,<1.8",
 ]
 
+[project.scripts]
+profiler-bench-databricks = "profiler_bench.databricks.client:main"
+
 [tool.uv.sources]
 dbldatagen-profiler = { workspace = true }
 
@@ -55,6 +58,7 @@ pattern = "__version__ = \"(?P<version>[^\"]+)\""
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/profiler_bench"]
+force-include = { "policies" = "policies" }
 
 [tool.black]
 target-version = ["py310"]

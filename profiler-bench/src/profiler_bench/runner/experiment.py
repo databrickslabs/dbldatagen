@@ -14,7 +14,7 @@ from profiler_bench.catalog import DATASETS, REAL_DATASETS, Unavailable
 from profiler_bench.catalog.real import PARTS, SPLIT, SPLIT_REPORT, materialize_part, split_dir
 from profiler_bench.evaluate.evaluate import evaluate_experiment
 from profiler_bench.runner.baseline_cache import config_hash, dataset_identity, environment, load_entry, store_entry
-from profiler_bench.runner.fidelity_run import DEFAULT_FIDELITY_CELL_TIMEOUT_S, paired_seeds, run_fidelity_samples
+from profiler_bench.runner.fidelity_run import paired_seeds, run_fidelity_samples
 from profiler_bench.runner.identity import (
     BuildIdentity,
     HarnessIdentity,
@@ -25,11 +25,6 @@ from profiler_bench.runner.identity import (
 from profiler_bench.runner.measure import check_profile_determinism, run_speed_samples
 from profiler_bench.runner.policy import apply_screen_overrides, effective_speed_samples, load_policy
 from profiler_bench.runner.scorer import FakeScorer, Scorer, try_real_scorer
-from profiler_bench.runner.spark_conf import (
-    DEFAULT_FIDELITY_DRIVER_MEMORY,
-    EXPERIMENT_FIDELITY_MASTER,
-    fidelity_spark_config,
-)
 
 
 @dataclass(frozen=True)
@@ -48,8 +43,6 @@ class ExperimentConfig:
         cache_dir: Optional catalog cache directory for workers.
         proposal: Optional proposal metadata written as `proposal.json`.
         speed_tiers: Override for speed tiers from the policy.
-        fidelity_driver_memory: Driver heap for fidelity workers only (speed policy spark unchanged).
-        fidelity_cell_timeout_s: Wall-clock timeout for one (build, dataset) fidelity worker.
         baseline_cache: Reuse and store baseline-build samples across experiments.
         baseline_cache_dir: Baseline cache location; defaults to `profiler/rsi/experiments/.cache/baseline`.
         stage: `official` (default) or `screen` (tier-r screening; accuracy proposals only; synthetic only).
@@ -68,8 +61,6 @@ class ExperimentConfig:
     proposal: dict[str, Any] | None = None
     speed_tiers: Sequence[str] | None = None
     command_line: Sequence[str] | None = None
-    fidelity_driver_memory: str = DEFAULT_FIDELITY_DRIVER_MEMORY
-    fidelity_cell_timeout_s: float = DEFAULT_FIDELITY_CELL_TIMEOUT_S
     baseline_cache: bool = True
     baseline_cache_dir: Path | None = None
     stage: str = "official"
@@ -199,15 +190,10 @@ def run_experiment(config: ExperimentConfig) -> Path:
     if speed_n[fidelity_tier] < 1:
         raise ValueError(f"fidelity tier {fidelity_tier!r} needs at least one speed sample for its profile")
     dataset_seed = int(policy.get("dataset_seed", 0))
-    fidelity_parallelism = int(policy.get("fidelity_parallelism", 1))
     real_root = config.cache_dir
     real_datasets, real_skipped, real_reports = prepare_real(real_requested, fidelity_tier, real_root)
     real_speed_n = {fidelity_tier: speed_n[fidelity_tier]}
 
-    fidelity_spark = fidelity_spark_config(
-        driver_memory=config.fidelity_driver_memory,
-        master=EXPERIMENT_FIDELITY_MASTER,
-    )
     scorer = config.scorer or try_real_scorer(
         cache_dir=out / "cache",
         harness_hash=harness.harness_hash,
@@ -229,7 +215,6 @@ def run_experiment(config: ExperimentConfig) -> Path:
         speed_n=speed_n,
         real_speed_n=real_speed_n,
         fidelity_tier=fidelity_tier,
-        fidelity_spark=fidelity_spark,
         scorer=scorer_baseline,
         cache_speed=proposal_type == "accuracy",
         catalog_root=config.cache_dir,
@@ -252,9 +237,6 @@ def run_experiment(config: ExperimentConfig) -> Path:
         "speed_tiers": speed_tiers,
         "speed_samples_effective": speed_n,
         "fidelity_tier": fidelity_tier,
-        "fidelity_spark": fidelity_spark,
-        "fidelity_parallelism": fidelity_parallelism,
-        "fidelity_cell_timeout_s": float(config.fidelity_cell_timeout_s),
         "fidelity_model_source": "harness",
         "baseline_cache_enabled": cache_root is not None,
         "baseline_cache_parts": {
@@ -304,12 +286,9 @@ def run_experiment(config: ExperimentConfig) -> Path:
         policy=policy,
         samples_dir=samples_dir,
         dataset_seed=dataset_seed,
-        fidelity_spark=fidelity_spark,
         cache_dir=out / "cache",
         harness_hash=harness.harness_hash,
         metrics_config_hash=harness.metrics_config_hash,
-        cell_timeout_s=float(config.fidelity_cell_timeout_s),
-        parallelism=fidelity_parallelism,
         cached_baseline={dataset: entry["records"] for (dataset, _), entry in fidelity_hits.items()},
         real_root=real_root,
     )
@@ -330,7 +309,6 @@ def _baseline_cache_state(
     speed_n: dict[str, int],
     real_speed_n: dict[str, int],
     fidelity_tier: str,
-    fidelity_spark: dict[str, Any],
     scorer: Scorer,
     cache_speed: bool,
     catalog_root: Path | None,
@@ -352,7 +330,6 @@ def _baseline_cache_state(
                     datasets=names,
                     speed_n=tiers,
                     fidelity_tier=fidelity_tier,
-                    fidelity_spark=fidelity_spark,
                     scorer=scorer,
                     cache_speed=cache_speed,
                     catalog_root=catalog_root,
@@ -381,7 +358,6 @@ def _cache_keys(
     datasets: Sequence[str],
     speed_n: dict[str, int],
     fidelity_tier: str,
-    fidelity_spark: dict[str, Any],
     scorer: Scorer,
     cache_speed: bool,
     catalog_root: Path | None,
@@ -427,7 +403,7 @@ def _cache_keys(
             "dataset": dataset,
             "tier": fidelity_tier,
             "sampler_seeds": paired_seeds(int(policy.get("fidelity_seeds", 5))),
-            "spark_hash": config_hash(fidelity_spark),
+            "spark_runtime": "active-session",
             "scorer_hash": config_hash(_scorer_fingerprint(scorer)),
             "environment": environment(java=False),
         }

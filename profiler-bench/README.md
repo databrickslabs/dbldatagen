@@ -425,39 +425,30 @@ The reference sampler is designed for benchmark tiers up to `s` (about 100,000 r
 ## RSI runner and evaluator
 
 `profiler_bench.runner` compares a frozen **baseline** profiler build with a **candidate** build under a frozen
-harness. Each build is a git worktree plus commit; the **speed** worker imports that worktree's `profiler/src` via
-`PYTHONPATH` in a **fresh subprocess**. Speed samples time `profile_tables` (driver wall, process CPU, peak RSS)
-after an untimed warmup, rotate baseline/candidate order across cases, and record profile hashes under the policy's
-timed Spark config (unchanged by fidelity settings). The default policy (version 3.0.0) times speed on `local[8]` with
-an 8 GiB driver (other confs unchanged; 1.x used `local[2]` and 2 GiB). Speed results under 1.x are not comparable
-with 2.0.0; old experiments re-evaluate against the policy recorded in their own `run.json`. The speed baselines in
-`profiler/rsi/BASELINE.md` were measured under 1.x and must be re-measured (P1.8e). The nested tier-m OOM at 2 GiB is
-no longer the binding limit, so rsi-0007 targets wall time rather than completion. Speed and data-volume proposals take
-N=15 speed samples per build and case for tiers `s` and `m`. Accuracy proposals, whose speed gates are off, take only
-a smoke check from `speed_samples_accuracy` (2 per build and case at tier `s`, none at `m`). `run.json` records the
-count actually used as `speed_samples_effective`, and the evaluator's expected matrix uses it (runs recorded before
-this field use the policy's `speed_samples`). Fidelity samples take one
-profile per build/dataset at the fidelity tier and score it with the reference sampler and fidelity metrics for K
-**paired** sampler seeds. Each
-`(build, dataset)` cell runs in its own fidelity worker subprocess with one SparkSession reused across all K seeds
-(profile in via file, score JSON out via file; cross-cell isolation and per-seed failure records unchanged; default
-per-cell timeout 45 minutes via `ExperimentConfig.fidelity_cell_timeout_s`, recorded as `fidelity_cell_timeout_s`).
-Results are byte-identical to creating a fresh session per seed; set `PROFILER_BENCH_FIDELITY_SESSION=fresh` only for
-equivalence or timing measurements. Speed samples keep one fresh process per sample so timing does not change. On
-timeout the parent SIGTERMs then SIGKILLs the worker process group so orphan JVMs cannot survive. Builds rotate per dataset the same way speed
-samples do. Up to `fidelity_parallelism` cells (policy default 3) run at once, each on `local[4]` with an 8 GiB
-driver; each cell writes only its own sample files and records keep the serial order, so results are byte-identical
-to serial execution. Fidelity always starts after every speed sample has finished, and speed samples run one at a
-time, so timing never shares the machine with other benchmark work. A crash, timeout, or invalid worker payload in one cell cannot affect any other cell; that cell's seed
-records are `ok=false` with `error_class` (`WorkerTimeout`, `WorkerCrashed`, `WorkerOutputInvalid`,
-`WorkerOutputMismatch`, or `MissingProfileError`). Fidelity workers use a fixed Spark config recorded in `run.json`
-as `fidelity_spark` (default `spark.driver.memory=8g`, override with `ExperimentConfig.fidelity_driver_memory`;
-shuffle partitions sized for `local[N]`). Fidelity workers deliberately parse profiles with the **frozen harness**
-`dbldatagen_profiler.model` (`run.json` records `fidelity_model_source: harness`): the harness, sampler, and scorer
-are frozen per experiment, and a candidate's profile JSON is the only candidate input. Speed workers keep importing
-the candidate profiler from its worktree. Each result includes the full reconstruction, structure, privacy, and
-real-vs-real ceiling detail. Ceilings are cached by dataset, tier, and harness hash in the experiment cache under an
-fcntl lock with atomic writes. Baseline-build samples are also cached across experiments in
+harness. Official runs use the Databricks Asset Bundle in this directory. Both jobs use DBR 18 LTS on a regular
+Azure job cluster with `Standard_E16ds_v5` driver and workers, Job Compute policy, spot with fallback, and 128
+shuffle partitions. `worker_count` is a bundle variable and defaults to **2**.
+
+The `benchmark` job has sequential baseline, candidate, and evaluation tasks on one job cluster. Each build task
+installs its own profiler wheel plus the immutable harness wheel, then loops through datasets, speed samples, and
+paired fidelity seeds in process on the cluster's active Spark session. Session timezone, ANSI mode, and Arrow are
+set explicitly and recorded in `run.json`. Progress is logged for every dataset, sample, and seed. Results are
+written atomically under `/Volumes/gh_workspace_001/profiler_bench/runs/<experiment_id>/`. The `tests` job installs
+the branch wheels and runs `pytest profiler/tests profiler-bench/tests` on the same cluster shape. Each task has a
+60-minute timeout and each job has a hard cap.
+
+The local launcher only builds and uploads wheels, deploys the bundle, starts a bundle run, prints its Jobs URL,
+polls it (including transient authorization failures), and downloads benchmark results:
+
+```bash
+profiler-bench-databricks tests --candidate-worktree .. --timeout 7200
+profiler-bench-databricks benchmark --experiment-id smoke --tier xs --seeds 0 --timeout 10800
+```
+
+Speed samples retain the warmup, counts, and recorded A/B rotation. All measurements on this cluster shape form a
+new baseline and are not comparable with the former local-Spark baseline. Each result includes the full
+reconstruction, structure, privacy, and real-vs-real ceiling detail. Ceilings are cached by dataset, tier, and
+harness hash in the experiment cache under an fcntl lock with atomic writes. Baseline-build samples are also cached across experiments in
 `profiler/rsi/experiments/.cache/baseline/` (git-ignored). Fidelity entries (the baseline profile and its K per-seed
 scores) are reused for any proposal type. Speed entries (all N baseline samples of one dataset and tier) are reused
 only for accuracy proposals; speed and data-volume proposals always time both builds fresh in the same run, with

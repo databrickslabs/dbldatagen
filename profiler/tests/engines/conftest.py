@@ -13,14 +13,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.fixture(scope="session")
 def spark() -> Iterator[SparkSession]:
-    """Provides a session-scoped local Spark session."""
-    session = (
-        SparkSession.builder.master("local[2]")
-        .appName("dbldatagen_profiler_test")
-        .config("spark.sql.shuffle.partitions", "2")
-        .config("spark.sql.session.timeZone", "UTC")
-        .config("spark.ui.enabled", "false")
-        .getOrCreate()
-    )
+    """Provides the active cluster session, or an untuned local fallback."""
+    session = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+    session.conf.set("spark.sql.session.timeZone", "UTC")
     yield session
-    session.stop()

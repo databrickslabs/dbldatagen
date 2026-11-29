@@ -19,7 +19,6 @@
   },
   "fidelity_seeds": 5,
   "fidelity_tier": "s",
-  "fidelity_parallelism": 3,
   "speed_tiers": ["s", "m"],
   "dataset_seed": 0,
   "screen": {
@@ -59,20 +58,11 @@
     "hard_guard": true,
     "note": "Privacy cannot be disabled; every candidate dataset x seed must set privacy_passed=true."
   },
-  "spark": {
-    "master": "local[8]",
-    "configs": {
-      "spark.sql.shuffle.partitions": "2",
-      "spark.sql.session.timeZone": "UTC",
-      "spark.ui.enabled": "false",
-      "spark.driver.memory": "8g"
-    }
-  },
   "not_measured": [
     "Spark executor / JVM heap and RSS (driver process RSS only)",
     "GPU / accelerator time",
     "network and disk IO bytes",
-    "cluster-scale Spark (local[*] only)",
+    "executor / JVM heap and RSS",
     "end-to-end dbldatagen generation from the profile"
   ]
 }

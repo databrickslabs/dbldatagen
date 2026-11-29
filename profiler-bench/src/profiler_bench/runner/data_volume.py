@@ -4,21 +4,17 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
 import sys
-import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from profiler_bench.catalog import DATASETS
 from profiler_bench.evaluate.evaluate import evaluate_experiment
-from profiler_bench.runner.fidelity_run import DEFAULT_FIDELITY_CELL_TIMEOUT_S
 from profiler_bench.runner.identity import BuildIdentity, identify_build, identify_harness, machine_info
 from profiler_bench.runner.policy import load_policy
 from profiler_bench.runner.scorer import FakeScorer, Scorer, try_real_scorer
-from profiler_bench.runner.spark_conf import DEFAULT_FIDELITY_DRIVER_MEMORY, fidelity_spark_config
 from profiler_bench.runner.subset import DEFAULT_FRACTIONS, DEFAULT_MAX_CLOSURE_ITERATIONS
 
 
@@ -37,8 +33,6 @@ class DataVolumeConfig:
     cache_dir: Path | None = None
     proposal: dict[str, Any] | None = None
     command_line: Sequence[str] | None = None
-    fidelity_driver_memory: str = DEFAULT_FIDELITY_DRIVER_MEMORY
-    fidelity_cell_timeout_s: float = DEFAULT_FIDELITY_CELL_TIMEOUT_S
     fractions: Sequence[float] | None = None
     subset_seeds: int | None = None
     fidelity_seeds: int | None = None
@@ -92,7 +86,6 @@ def run_data_volume_experiment(config: DataVolumeConfig) -> Path:
         proposal = {**proposal, "type": "data_volume"}
     (out / "proposal.json").write_text(json.dumps(proposal, indent=2, sort_keys=True) + "\n")
 
-    fidelity_spark = fidelity_spark_config(driver_memory=config.fidelity_driver_memory)
     max_closure_iterations = int(
         (policy.get("data_volume") or {}).get("max_closure_iterations", DEFAULT_MAX_CLOSURE_ITERATIONS)
     )
@@ -105,8 +98,6 @@ def run_data_volume_experiment(config: DataVolumeConfig) -> Path:
         "subset_seeds": subset_seeds,
         "fidelity_seeds": fidelity_seeds,
         "fidelity_tier": fidelity_tier,
-        "fidelity_spark": fidelity_spark,
-        "fidelity_cell_timeout_s": float(config.fidelity_cell_timeout_s),
         "fidelity_model_source": "harness",
         "subset_method": "fk_preserving_uniform",
         "max_closure_iterations": max_closure_iterations,
@@ -149,7 +140,6 @@ def run_data_volume_experiment(config: DataVolumeConfig) -> Path:
         dataset_seed=int(policy.get("dataset_seed", 0)),
         cache_dir=score_cache,
         use_worker=not isinstance(scorer, FakeScorer),
-        fidelity_spark=fidelity_spark,
         harness_hash=harness.harness_hash,
         metrics_config_hash=harness.metrics_config_hash,
     )
@@ -171,25 +161,16 @@ def run_data_volume_samples(
     samples_dir: Path,
     dataset_seed: int = 0,
     cache_dir: Path | None = None,
-    use_worker: bool = True,
+    use_worker: bool = False,
     python_exe: str | None = None,
-    fidelity_spark: dict[str, Any] | None = None,
     harness_hash: str = "harness",
     metrics_config_hash: str = "metrics",
 ) -> list[dict[str, Any]]:
-    """Profiles each subset and scores reconstruction against the full tables.
-
-    Real scoring runs in a fidelity_worker subprocess with its own SparkSession so
-    the parent process (and any session-scoped pytest Spark fixture) stays clean.
-    """
+    """Profiles each subset and scores reconstruction on the active Spark session."""
     samples_dir.mkdir(parents=True, exist_ok=True)
     records: list[dict[str, Any]] = []
-    exe = python_exe or sys.executable
-    spark_cfg = fidelity_spark or fidelity_spark_config()
-    with tempfile.TemporaryDirectory(prefix="rsi-dv-policy-") as tmp:
-        policy_path = Path(tmp) / "policy.json"
-        policy_path.write_text(json.dumps(policy, sort_keys=True))
-        for dataset in datasets:
+    del python_exe
+    for dataset in datasets:
             for role, build in builds.items():
                 for fraction in fractions:
                     for subset_seed in range(subset_seeds):
@@ -202,46 +183,17 @@ def run_data_volume_samples(
                             subset_seed=subset_seed,
                             dataset_seed=dataset_seed,
                             policy=policy,
-                            policy_path=policy_path,
                             cache_dir=cache_dir,
-                            python_exe=exe,
                             use_worker=use_worker,
                             scorer=scorers[role],
                         )
-                        if use_worker:
-                            batch = _score_subset_via_worker(
-                                role=role,
-                                dataset=dataset,
-                                tier=tier,
-                                fraction=float(fraction),
-                                subset_seed=subset_seed,
-                                fidelity_seeds=fidelity_seeds,
-                                dataset_seed=dataset_seed,
-                                profile_payload=profile_payload,
-                                scorer=scorers[role],
-                                samples_dir=samples_dir,
-                                cache_dir=cache_dir,
-                                fidelity_spark=spark_cfg,
-                                harness_hash=harness_hash,
-                                metrics_config_hash=metrics_config_hash,
-                                python_exe=exe,
+                        for seed in range(fidelity_seeds):
+                            record = _score_subset_profile(
+                                role=role, dataset=dataset, tier=tier, fraction=float(fraction),
+                                subset_seed=subset_seed, seed=seed, dataset_seed=dataset_seed,
+                                profile_payload=profile_payload, scorer=scorers[role], samples_dir=samples_dir,
                             )
-                            records.extend(batch)
-                        else:
-                            for seed in range(fidelity_seeds):
-                                record = _score_subset_profile(
-                                    role=role,
-                                    dataset=dataset,
-                                    tier=tier,
-                                    fraction=float(fraction),
-                                    subset_seed=subset_seed,
-                                    seed=seed,
-                                    dataset_seed=dataset_seed,
-                                    profile_payload=profile_payload,
-                                    scorer=scorers[role],
-                                    samples_dir=samples_dir,
-                                )
-                                records.append(record)
+                            records.append(record)
     return records
 
 
@@ -255,9 +207,7 @@ def _profile_subset(
     subset_seed: int,
     dataset_seed: int,
     policy: dict[str, Any],
-    policy_path: Path,
     cache_dir: Path | None,
-    python_exe: str,
     use_worker: bool,
     scorer: Scorer,
 ) -> dict[str, Any]:
@@ -282,44 +232,21 @@ def _profile_subset(
             "role": role,
         }
 
-    with tempfile.TemporaryDirectory(prefix="rsi-dv-out-") as tmp:
-        out = Path(tmp) / "worker.json"
-        command = [
-            python_exe,
-            "-m",
-            "profiler_bench.runner.worker",
-            "--worktree",
-            str(build.worktree),
-            "--dataset",
-            dataset,
-            "--tier",
-            tier,
-            "--seed",
-            str(dataset_seed),
-            "--policy-json",
-            str(policy_path),
-            "--out",
-            str(out),
-            "--fraction",
-            str(fraction),
-            "--subset-seed",
-            str(subset_seed),
-        ]
-        if cache_dir is not None:
-            command.extend(["--cache-dir", str(cache_dir)])
-        completed = subprocess.run(command, check=False, capture_output=True, text=True)
-        if out.is_file():
-            payload = json.loads(out.read_text())
-        else:
-            payload = {
-                "ok": False,
-                "error": "worker produced no output",
-                "stdout": completed.stdout[-4000:],
-                "stderr": completed.stderr[-4000:],
-            }
-        payload["returncode"] = completed.returncode
-        payload["role"] = role
-        return cast(dict[str, Any], payload)
+    from pyspark.sql import SparkSession  # noqa: PLC0415
+    from dbldatagen_profiler.engines.spark.engine import profile_tables  # noqa: PLC0415
+    from profiler_bench.catalog import load, materialize  # noqa: PLC0415
+    from profiler_bench.runner.measure import _prepare_profiler_import  # noqa: PLC0415
+    from profiler_bench.runner.subset import subset_tables  # noqa: PLC0415
+
+    _prepare_profiler_import(Path(build.worktree))
+    spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+    tables = load(dataset, tier, seed=dataset_seed, spark=spark, sample_seed=dataset_seed)
+    manifest = materialize(dataset, tier, seed=dataset_seed, sample_seed=dataset_seed).manifest
+    subset = subset_tables(tables, manifest, fraction=fraction, subset_seed=subset_seed)
+    started = __import__("time").perf_counter()
+    profile = profile_tables(subset.tables).model_dump(mode="json")
+    return {"ok": True, "profile": profile, "subset": subset.to_meta(),
+            "wall_s": __import__("time").perf_counter() - started, "role": role}
 
 
 def _score_subset_via_worker(
@@ -482,6 +409,7 @@ def _score_subset_profile(
 ) -> dict[str, Any]:
     """In-process scoring for FakeScorer (no Spark)."""
     from profiler_bench.evaluate.data_volume import fraction_token  # noqa: PLC0415
+    from profiler_bench.runner.subset import apply_table_scales  # noqa: PLC0415
 
     base = {
         "kind": "fidelity",
@@ -508,10 +436,9 @@ def _score_subset_profile(
     subset_meta = profile_payload.get("subset") or {}
     scales = {str(name): float(value) for name, value in dict(subset_meta.get("scales") or {}).items()}
     try:
-        if not isinstance(scorer, FakeScorer):
-            raise TypeError("in-process data-volume scoring requires FakeScorer; real scoring uses fidelity_worker")
+        scaled = apply_table_scales(dict(profile or {}), scales) if scales else dict(profile or {})
         scores = scorer.score(
-            profile or {},
+            scaled,
             dataset=dataset,
             tier=tier,
             seed=seed,

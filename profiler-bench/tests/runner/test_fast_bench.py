@@ -22,7 +22,6 @@ from profiler_bench.runner.fidelity_run import run_fidelity_samples
 from profiler_bench.runner.identity import BuildIdentity
 from profiler_bench.runner.policy import DEFAULT_POLICY, effective_speed_samples, load_policy
 from profiler_bench.runner.scorer import FakeScorer
-from profiler_bench.runner.spark_conf import fidelity_spark_config
 
 
 DATASETS = ["numeric", "retail"]
@@ -33,16 +32,9 @@ def test_default_policy_is_3_0_0_with_discriminator_and_screen_defaults() -> Non
     assert policy["version"] == "3.0.0"
     assert policy["accuracy_metric"] == "discriminator"
     assert policy["discriminator"]["min_target_improvement"] == 0.02
-    assert policy["spark"]["master"] == "local[8]"
-    assert policy["spark"]["configs"] == {
-        "spark.sql.shuffle.partitions": "2",
-        "spark.sql.session.timeZone": "UTC",
-        "spark.ui.enabled": "false",
-        "spark.driver.memory": "8g",
-    }
+    assert "spark" not in policy
     assert policy["speed_samples"] == {"xs": 2, "r": 2, "s": 15, "m": 15}
     assert policy["speed_samples_accuracy"] == {"xs": 2, "r": 2, "s": 2, "m": 0}
-    assert policy["fidelity_parallelism"] == 3
     assert policy["screen"]["tier"] == "r"
     assert policy["screen"]["fidelity_seeds"] == 3
     assert policy["screen"]["margin"] == 0.5
@@ -345,17 +337,17 @@ def speed_log(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 @pytest.fixture
 def fidelity_log(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     log: list[dict[str, Any]] = []
-    real = fidelity_run._run_worker_command
+    real = fidelity_run.score_one_seed
 
-    def timed(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:  # noqa: ANN401
+    def timed(**kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
         start = time.monotonic()
-        result = real(command, **kwargs)
-        role = command[command.index("--role") + 1]
-        dataset = command[command.index("--dataset") + 1]
+        result = real(**kwargs)
+        role = kwargs["role"]
+        dataset = kwargs["dataset"]
         log.append({"role": role, "dataset": dataset, "start": start, "end": time.monotonic()})
         return result
 
-    monkeypatch.setattr(fidelity_run, "_run_worker_command", timed)
+    monkeypatch.setattr(fidelity_run, "score_one_seed", timed)
     return log
 
 
@@ -408,9 +400,8 @@ def test_accuracy_run_records_effective_n_and_passes_completeness(
 ) -> None:
     run = _run(setup, "acc")
     assert run["speed_samples_effective"] == {"xs": 2}
-    assert run["fidelity_parallelism"] == 3
-    assert run["fidelity_spark"]["master"] == "local[4]"
-    assert run["fidelity_spark"]["configs"]["spark.driver.memory"] == "8g"
+    assert "fidelity_parallelism" not in run
+    assert "fidelity_spark" not in run
     assert run["baseline_cached"] is False
     assert len(speed_log) == 2 * 2 * len(DATASETS)
     verdict = json.loads((setup["repo"] / "profiler/rsi/experiments/acc/verdict.json").read_text())
@@ -635,7 +626,6 @@ def _fidelity_run(samples_dir: Path, parallelism: int, scorer: FakeScorer) -> li
         datasets=datasets,
         policy={"fidelity_tier": "xs", "fidelity_seeds": 2},
         samples_dir=samples_dir,
-        fidelity_spark=fidelity_spark_config(),
         parallelism=parallelism,
     )
 

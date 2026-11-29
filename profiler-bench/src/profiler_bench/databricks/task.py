@@ -1,0 +1,280 @@
+"""Cluster-side entry point for the benchmark bundle."""
+
+# Imports intentionally follow wheel installation in this directly executed task.
+# ruff: noqa: PLC0415, ANN401, PLR0915
+
+from __future__ import annotations
+
+import argparse
+import gc
+import hashlib
+import json
+import os
+import resource
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+def _install(*wheels: str) -> None:
+    paths = [wheel for wheel in wheels if wheel]
+    if not paths:
+        raise ValueError("wheel paths are required")
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-deps", "--force-reinstall", *paths],
+        check=True,
+    )
+
+
+def _sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run-build")
+    run.add_argument("--role", choices=("baseline", "candidate"), required=True)
+    run.add_argument("--experiment-id", required=True)
+    run.add_argument("--profiler-wheel", required=True)
+    run.add_argument("--harness-wheel", required=True)
+    run.add_argument("--proposal-type", required=True)
+    run.add_argument("--datasets", default="")
+    run.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
+    run.add_argument("--tier", required=True)
+    run.add_argument("--seeds", required=True)
+    evaluate = sub.add_parser("evaluate")
+    evaluate.add_argument("--experiment-id", required=True)
+    evaluate.add_argument("--harness-wheel", required=True)
+    return parser
+
+
+def _spark() -> Any:
+    from pyspark.sql import SparkSession
+
+    return SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+
+
+def _datasets(suite: str, selected: str) -> list[str]:
+    from profiler_bench.catalog import DATASETS, REAL_DATASETS
+
+    available = {
+        "synthetic": sorted(DATASETS),
+        "real": sorted(REAL_DATASETS),
+        "all": sorted([*DATASETS, *REAL_DATASETS]),
+    }[suite]
+    requested = [item for item in selected.split(",") if item] or available
+    unknown = sorted(set(requested) - set(available))
+    if unknown:
+        raise ValueError(f"datasets outside suite {suite}: {unknown}")
+    return requested
+
+
+def _profile(dataset: str, tier: str, dataset_seed: int, spark: Any, cache: Path) -> dict[str, Any]:
+    from dbldatagen_profiler.engines.spark.engine import profile_tables
+    from dbldatagen_profiler.model import dump_profile, load_profile
+    from profiler_bench.catalog import REAL_DATASETS, load
+    from profiler_bench.catalog.real import load_part
+    from profiler_bench.runner.identity import profile_content_hash
+
+    tables = (
+        load_part(REAL_DATASETS[dataset], tier, "profiled", spark, cache)
+        if dataset in REAL_DATASETS
+        else load(dataset, tier, seed=dataset_seed, spark=spark, sample_seed=dataset_seed)
+    )
+    for frame in tables.values():
+        frame.count()
+    print(f"phase=warmup dataset={dataset}", flush=True)
+    profile_tables(tables)
+    gc.collect()
+    cpu_before = time.process_time()
+    wall_before = time.perf_counter()
+    profile = profile_tables(tables)
+    wall_s = time.perf_counter() - wall_before
+    cpu_s = time.process_time() - cpu_before
+    profile_obj = json.loads(dump_profile(profile))
+    load_profile(profile_obj, strict=False)
+    peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
+    return {
+        "profile": profile_obj,
+        "profile_hash": profile_content_hash(profile_obj),
+        "wall_s": wall_s,
+        "cpu_s": cpu_s,
+        "peak_rss_bytes": peak,
+    }
+
+
+def _stage_real(dataset: str, tier: str, spark: Any, cache: Path) -> None:
+    """Stages a workspace dataset into the frozen real-data split used by the scorer."""
+    from profiler_bench.catalog import REAL_DATASETS
+    from profiler_bench.catalog.real import _write, instance_dir, materialize_part
+
+    spec = REAL_DATASETS[dataset]
+    full = instance_dir(spec, "full", cache)
+    if not (full / "meta.json").is_file():
+        tables = {}
+        for table in spec.tables:
+            print(f"phase=real-read dataset={dataset} table={table.name}", flush=True)
+            tables[table.name] = spark.table(table.source).toArrow()
+        _write(full, tables, spec.manifest("full", tables))
+    for part in ("profiled", "ceiling", "holdout"):
+        print(f"phase=real-split dataset={dataset} part={part} tier={tier}", flush=True)
+        materialize_part(spec, tier, part, cache)
+
+
+def _run_build(args: argparse.Namespace) -> int:
+    _install(args.harness_wheel, args.profiler_wheel)
+    import dbldatagen_profiler
+    import profiler_bench
+    from profiler_bench.databricks.environment import fingerprint
+    from profiler_bench.databricks.io import atomic_json, experiment_root
+    from profiler_bench.runner.fidelity_run import score_one_seed
+    from profiler_bench.runner.identity import identify_harness
+    from profiler_bench.runner.policy import DEFAULT_POLICY, effective_speed_samples, load_policy
+    from profiler_bench.runner.scorer import try_real_scorer
+
+    spark = _spark()
+    environment = fingerprint(spark)
+    policy = load_policy(DEFAULT_POLICY)
+    policy.pop("fidelity_parallelism", None)
+    policy.pop("spark", None)
+    policy["fidelity_tier"] = args.tier
+    seeds = [int(seed) for seed in args.seeds.split(",") if seed != ""]
+    policy["fidelity_seeds"] = len(seeds)
+    datasets = _datasets(args.suite, args.datasets)
+    root = experiment_root(args.experiment_id)
+    samples = root / "samples"
+    cache = Path("/local_disk0/profiler-bench") / args.experiment_id
+    cache.mkdir(parents=True, exist_ok=True)
+    os.environ["PROFILER_BENCH_CACHE"] = str(cache)
+    harness = identify_harness(policy=policy)
+    scorer = try_real_scorer(
+        cache_dir=cache,
+        harness_hash=harness.harness_hash,
+        metrics_config_hash=harness.metrics_config_hash,
+        real_root=cache,
+    )
+    if scorer is None:
+        raise RuntimeError("real scorer is unavailable")
+    speed_n = int(effective_speed_samples(policy, args.proposal_type).get(args.tier, 0))
+    records: list[dict[str, Any]] = []
+    started = time.time()
+    for case_index, dataset in enumerate(datasets):
+        print(f"phase=dataset-start role={args.role} dataset={dataset}", flush=True)
+        from profiler_bench.catalog import REAL_DATASETS
+
+        if dataset in REAL_DATASETS:
+            _stage_real(dataset, args.tier, spark, cache)
+        representative = None
+        for sample_index in range(speed_n):
+            measured = _profile(dataset, args.tier, int(policy.get("dataset_seed", 0)), spark, cache)
+            representative = measured["profile"]
+            order = ["baseline", "candidate"] if (sample_index + case_index) % 2 == 0 else ["candidate", "baseline"]
+            record = {
+                "kind": "speed",
+                "role": args.role,
+                "dataset": dataset,
+                "tier": args.tier,
+                "sample_index": sample_index,
+                "order": order,
+                "ok": True,
+                **measured,
+            }
+            atomic_json(samples / f"speed-{args.role}-{dataset}-{args.tier}-{sample_index}.json", record)
+            records.append(record)
+            print(f"phase=speed-done role={args.role} dataset={dataset} sample={sample_index}", flush=True)
+        if representative is None:
+            raise RuntimeError(f"tier {args.tier} has no speed sample for {dataset}")
+        for seed in seeds:
+            record = score_one_seed(
+                role=args.role,
+                dataset=dataset,
+                tier=args.tier,
+                seed=seed,
+                profile=representative,
+                scorer=scorer,
+                dataset_seed=int(policy.get("dataset_seed", 0)),
+            )
+            record["environment"] = environment
+            atomic_json(samples / f"fidelity-{args.role}-{dataset}-{args.tier}-seed-{seed}.json", record)
+            records.append(record)
+            print(f"phase=fidelity-done role={args.role} dataset={dataset} seed={seed} ok={record['ok']}", flush=True)
+    role_meta = {
+        "role": args.role,
+        "elapsed_s": time.time() - started,
+        "environment": environment,
+        "profiler": {
+            "wheel": args.profiler_wheel,
+            "wheel_sha256": _sha256(args.profiler_wheel),
+            "module_file": str(Path(dbldatagen_profiler.__file__).resolve()),
+        },
+        "harness": {
+            "wheel": args.harness_wheel,
+            "wheel_sha256": _sha256(args.harness_wheel),
+            "module_file": str(Path(profiler_bench.__file__).resolve()),
+            **harness.to_dict(),
+        },
+        "record_count": len(records),
+    }
+    atomic_json(root / f"{args.role}.json", role_meta)
+    if args.role == "baseline":
+        atomic_json(root / "proposal.json", {"type": args.proposal_type, "targets": datasets})
+        atomic_json(
+            root / "run.json",
+            {
+                "experiment_id": args.experiment_id,
+                "control": False,
+                "suite": args.suite,
+                "datasets": datasets,
+                "fidelity_tier": args.tier,
+                "speed_tiers": [args.tier],
+                "speed_samples_effective": {args.tier: speed_n},
+                "policy": policy,
+                "proposal_type": args.proposal_type,
+                "environment": environment,
+                "baseline": role_meta["profiler"],
+                "harness": role_meta["harness"],
+                "not_measured": policy.get("not_measured", []),
+                "cluster_spec": {
+                    "spark_version": "18.x-scala2.13",
+                    "node_type_id": "Standard_E16ds_v5",
+                    "worker_count": int(spark.conf.get("spark.databricks.clusterUsageTags.clusterWorkers", "2")),
+                    "spark.sql.shuffle.partitions": spark.conf.get("spark.sql.shuffle.partitions"),
+                },
+            },
+        )
+    else:
+        run_path = root / "run.json"
+        run = json.loads(run_path.read_text())
+        run["candidate"] = role_meta["profiler"]
+        run["control"] = run["baseline"]["wheel_sha256"] == role_meta["profiler"]["wheel_sha256"]
+        atomic_json(run_path, run)
+    return 0
+
+
+def _evaluate(args: argparse.Namespace) -> int:
+    _install(args.harness_wheel)
+    from profiler_bench.databricks.io import experiment_root
+    from profiler_bench.evaluate.evaluate import evaluate_experiment
+
+    root = experiment_root(args.experiment_id)
+    print(f"phase=evaluate-start experiment={args.experiment_id}", flush=True)
+    evaluate_experiment(root)
+    print(f"phase=evaluate-done experiment={args.experiment_id}", flush=True)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    return _run_build(args) if args.command == "run-build" else _evaluate(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

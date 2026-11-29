@@ -20,19 +20,10 @@ def catalog_cache(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
 
 @pytest.fixture(scope="session")
 def spark() -> SparkSession:
-    """Returns a local Spark session with a UTC session time zone."""
-    active = SparkSession.getActiveSession()
-    if active is not None:
-        active.conf.set("spark.sql.session.timeZone", "UTC")
-        return active
-    return (
-        SparkSession.builder.master("local[2]")
-        .appName("profiler_bench_test")
-        .config("spark.sql.shuffle.partitions", "2")
-        .config("spark.sql.session.timeZone", "UTC")
-        .config("spark.ui.enabled", "false")
-        .getOrCreate()
-    )
+    """Returns the cluster session, with an untuned fallback for local users."""
+    session = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+    session.conf.set("spark.sql.session.timeZone", "UTC")
+    return session
 
 
 def pytest_configure(config: pytest.Config) -> None:

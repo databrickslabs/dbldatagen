@@ -1,0 +1,26 @@
+bundle:
+  name: dbldatagen-profiler-bench
+
+include:
+  - resources/*.yml
+
+sync:
+  paths:
+    - ..
+
+variables:
+  worker_count:
+    description: Number of Standard_E16ds_v5 workers used by benchmark and test jobs.
+    default: 2
+  policy_id:
+    description: Azure Job Compute policy.
+    default: 000AEF15D6527E3D
+
+targets:
+  gh-workspace-001:
+    default: true
+    mode: development
+    workspace:
+      profile: gh-workspace-001
+      host: https://adb-7405616407247381.1.azuredatabricks.net
+

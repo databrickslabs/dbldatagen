@@ -1,0 +1,94 @@
+resources:
+  jobs:
+    benchmark:
+      name: dbldatagen-profiler-benchmark-${bundle.target}
+      timeout_seconds: 10800
+      parameters:
+        - {name: experiment_id, default: smoke}
+        - {name: baseline_profiler_wheel, default: ""}
+        - {name: candidate_profiler_wheel, default: ""}
+        - {name: harness_wheel, default: ""}
+        - {name: proposal_type, default: accuracy}
+        - {name: datasets, default: ""}
+        - {name: suite, default: synthetic}
+        - {name: tier, default: xs}
+        - {name: seeds, default: "0"}
+      job_clusters:
+        - job_cluster_key: benchmark_cluster
+          new_cluster: &regular_cluster
+            spark_version: 18.x-scala2.13
+            node_type_id: Standard_E16ds_v5
+            driver_node_type_id: Standard_E16ds_v5
+            num_workers: ${var.worker_count}
+            policy_id: ${var.policy_id}
+            spark_conf:
+              spark.sql.shuffle.partitions: "128"
+            azure_attributes:
+              availability: SPOT_WITH_FALLBACK_AZURE
+              first_on_demand: 1
+              spot_bid_max_price: 100
+      tasks:
+        - task_key: baseline
+          job_cluster_key: benchmark_cluster
+          timeout_seconds: 3600
+          spark_python_task:
+            python_file: ../src/profiler_bench/databricks/task.py
+            parameters:
+              - run-build
+              - --role=baseline
+              - --experiment-id={{job.parameters.experiment_id}}
+              - --profiler-wheel={{job.parameters.baseline_profiler_wheel}}
+              - --harness-wheel={{job.parameters.harness_wheel}}
+              - --proposal-type={{job.parameters.proposal_type}}
+              - --datasets={{job.parameters.datasets}}
+              - --suite={{job.parameters.suite}}
+              - --tier={{job.parameters.tier}}
+              - --seeds={{job.parameters.seeds}}
+        - task_key: candidate
+          depends_on: [{task_key: baseline}]
+          job_cluster_key: benchmark_cluster
+          timeout_seconds: 3600
+          spark_python_task:
+            python_file: ../src/profiler_bench/databricks/task.py
+            parameters:
+              - run-build
+              - --role=candidate
+              - --experiment-id={{job.parameters.experiment_id}}
+              - --profiler-wheel={{job.parameters.candidate_profiler_wheel}}
+              - --harness-wheel={{job.parameters.harness_wheel}}
+              - --proposal-type={{job.parameters.proposal_type}}
+              - --datasets={{job.parameters.datasets}}
+              - --suite={{job.parameters.suite}}
+              - --tier={{job.parameters.tier}}
+              - --seeds={{job.parameters.seeds}}
+        - task_key: evaluate
+          depends_on: [{task_key: candidate}]
+          job_cluster_key: benchmark_cluster
+          timeout_seconds: 3600
+          spark_python_task:
+            python_file: ../src/profiler_bench/databricks/task.py
+            parameters:
+              - evaluate
+              - --experiment-id={{job.parameters.experiment_id}}
+              - --harness-wheel={{job.parameters.harness_wheel}}
+
+    tests:
+      name: dbldatagen-profiler-tests-${bundle.target}
+      timeout_seconds: 7200
+      parameters:
+        - {name: profiler_wheel, default: ""}
+        - {name: harness_wheel, default: ""}
+      job_clusters:
+        - job_cluster_key: test_cluster
+          new_cluster: *regular_cluster
+      tasks:
+        - task_key: pytest
+          job_cluster_key: test_cluster
+          timeout_seconds: 3600
+          spark_python_task:
+            python_file: ../src/profiler_bench/databricks/test_task.py
+            parameters:
+              - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --harness-wheel={{job.parameters.harness_wheel}}
+              - --repo-root=${workspace.file_path}
+
