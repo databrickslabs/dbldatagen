@@ -437,8 +437,11 @@ views at task boundaries, then loops through datasets, speed samples, and
 paired fidelity seeds in process on the cluster's active Spark session. Session timezone, ANSI mode, and Arrow are
 set explicitly and recorded in `run.json`. Progress is logged for every dataset, sample, and seed. Results are
 written atomically under `/Volumes/gh_workspace_001/profiler_bench/runs/<experiment_id>/`. The `tests` job installs
-the branch wheels per task and runs `pytest profiler/tests profiler-bench/tests` on the same cluster. Each task has a
-60-minute timeout and each job has a hard cap.
+the branch wheels per task and runs `pytest profiler/tests profiler-bench/tests` independently on the same cluster,
+so both suites report even when one fails. On Databricks only, the two streaming crash-recovery parametrizations are
+skipped because an intentionally terminated stream fails the command after pytest catches it; the local Spark suite
+continues to cover recovery before and after checkpoint persistence. Each task has a 60-minute timeout and each job
+has a hard cap.
 
 The local launcher only builds and uploads wheels, deploys the bundle, starts a bundle run, prints its Jobs URL,
 polls it (including transient authorization failures), and downloads benchmark results:

@@ -106,7 +106,6 @@ resources:
               - --repo-root=${workspace.file_path}
               - --package=profiler
         - task_key: pytest_bench
-          depends_on: [{task_key: pytest_profiler}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
           libraries: *test_libraries
