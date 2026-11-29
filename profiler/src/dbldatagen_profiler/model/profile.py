@@ -26,7 +26,7 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
-SPEC_VERSION = "0.3.0"
+SPEC_VERSION = "0.4.0"
 SUPPORTED_MAJOR_VERSION = int(SPEC_VERSION.split(".", maxsplit=1)[0])
 STRICT_CONTEXT_KEY = "strict"
 DEFAULT_MIN_VALUE_COUNT = 10
@@ -860,6 +860,46 @@ class FanOutStats(_SpecModel):
         return self
 
 
+class ConditioningBin(_SpecModel):
+    """One already-published histogram bin used to condition a relationship."""
+
+    lower: Scalar
+    upper: Scalar
+
+
+class ConditionedValue(_SpecModel):
+    """A child categorical value and its k-safe count within one conditioning cell."""
+
+    value: Scalar
+    count: Count
+
+
+class ConditioningCell(_SpecModel):
+    """Fan-out and optional child categorical distribution for one parent value or bin."""
+
+    parent_value: Scalar | None = None
+    parent_bin: ConditioningBin | None = None
+    parent_count: Count
+    fan_out: FanOutStats
+    child_values: list[ConditionedValue] | None = None
+
+    @model_validator(mode="after")
+    def _check_selector(self) -> ConditioningCell:
+        if (self.parent_value is None) == (self.parent_bin is None):
+            raise ValueError("ConditioningCell requires exactly one of parent_value and parent_bin")
+        if self.child_values is not None and not self.child_values:
+            raise ValueError("ConditioningCell.child_values must not be empty")
+        return self
+
+
+class RelationshipConditioning(_SpecModel):
+    """Parent attribute whose published cells condition FK fan-out and a child categorical."""
+
+    parent_column: str
+    child_column: str | None = None
+    cells: list[ConditioningCell] = Field(min_length=1)
+
+
 class Relationship(_SpecModel):
     """Foreign key from child columns to parent key columns.
 
@@ -880,6 +920,7 @@ class Relationship(_SpecModel):
     coverage: Fraction
     confidence: Fraction | None = None
     fan_out: FanOutStats | None = None
+    conditioning: RelationshipConditioning | None = None
 
     @model_validator(mode="after")
     def _check_arity(self) -> Relationship:
@@ -984,7 +1025,8 @@ class Profile(_SpecModel):
 
     @model_validator(mode="after")
     def _check_relationship_refs(self) -> Profile:
-        columns = {table.name: {column.name for column in table.columns} for table in self.tables}
+        tables = {table.name: table for table in self.tables}
+        columns = {name: {column.name for column in table.columns} for name, table in tables.items()}
         if len(columns) != len(self.tables):
             raise ValueError("profile has duplicate table names")
         for rel in self.relationships or []:
@@ -994,13 +1036,86 @@ class Profile(_SpecModel):
                 unknown = sorted(set(refs) - columns[table])
                 if unknown:
                     raise ValueError(f"relationship refers to unknown columns {unknown} in table {table!r}")
+            if rel.conditioning is not None:
+                self._check_conditioning(rel, tables)
         return self
+
+    def _check_conditioning(self, rel: Relationship, tables: dict[str, TableProfile]) -> None:
+        conditioning = rel.conditioning
+        assert conditioning is not None
+        parent = next((c for c in tables[rel.parent_table].columns if c.name == conditioning.parent_column), None)
+        if parent is None:
+            raise ValueError(
+                f"relationship conditioning refers to unknown parent column {conditioning.parent_column!r}"
+            )
+        child = None
+        if conditioning.child_column is not None:
+            child = next((c for c in tables[rel.child_table].columns if c.name == conditioning.child_column), None)
+            if child is None:
+                raise ValueError(
+                    f"relationship conditioning refers to unknown child column {conditioning.child_column!r}"
+                )
+        top_values = {entry.value for entry in (parent.string or StringStats()).top_values or []}
+        histogram = parent.numeric.histogram if parent.numeric else None
+        published_bins = set(zip(histogram.edges, histogram.edges[1:], strict=True)) if histogram else set()
+        child_top_values = (
+            {entry.value for entry in (child.string or StringStats()).top_values or []} if child else set()
+        )
+        seen: set[tuple[object, ...]] = set()
+        k = self.privacy.min_value_count
+        for cell in conditioning.cells:
+            selector = _conditioning_selector(cell)
+            if selector in seen:
+                raise ValueError("relationship conditioning repeats a parent cell")
+            seen.add(selector)
+            _check_conditioning_cell(cell, parent, child, top_values, published_bins, child_top_values, k)
 
     @model_validator(mode="after")
     def _check_privacy(self) -> Profile:
         for table in self.tables:
             _check_table_privacy(table, self.privacy)
         return self
+
+
+def _conditioning_selector(cell: ConditioningCell) -> tuple[object, ...]:
+    if cell.parent_value is not None:
+        return ("value", cell.parent_value)
+    assert cell.parent_bin is not None
+    return ("bin", cell.parent_bin.lower, cell.parent_bin.upper)
+
+
+def _check_conditioning_cell(
+    cell: ConditioningCell,
+    parent: ColumnProfile,
+    child: ColumnProfile | None,
+    top_values: set[str],
+    published_bins: set[tuple[Scalar, Scalar]],
+    child_top_values: set[str],
+    k: int,
+) -> None:
+    if cell.parent_count < k:
+        raise ValueError(f"relationship conditioning parent cell covers fewer than {k} rows")
+    if cell.parent_value is not None:
+        check_literals(parent, [cell.parent_value], "relationship conditioning")
+        if cell.parent_value not in top_values:
+            raise ValueError("relationship conditioning parent value is not published in top_values")
+    else:
+        assert cell.parent_bin is not None
+        check_literals(parent, [cell.parent_bin.lower, cell.parent_bin.upper], "relationship conditioning")
+        if (cell.parent_bin.lower, cell.parent_bin.upper) not in published_bins:
+            raise ValueError("relationship conditioning parent bin is not a published histogram bin")
+    if cell.child_values is None:
+        return
+    if child is None:
+        raise ValueError("relationship conditioning child_values require child_column")
+    values = [item.value for item in cell.child_values]
+    check_literals(child, values, "relationship conditioning child values")
+    if len(set(values)) != len(values):
+        raise ValueError("relationship conditioning repeats a child value")
+    if any(item.count < k for item in cell.child_values):
+        raise ValueError(f"relationship conditioning child cell covers fewer than {k} rows")
+    if child_top_values and any(value not in child_top_values for value in values):
+        raise ValueError("relationship conditioning child value is not published in top_values")
 
 
 def _check_table_privacy(table: TableProfile, policy: PrivacyPolicy) -> None:

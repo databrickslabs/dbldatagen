@@ -5,9 +5,12 @@ import math
 import numpy as np
 import pytest
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 
 from dbldatagen_profiler.model import (
     ComparisonConstraint,
+    ConditionedValue,
+    ConditioningCell,
     DependenceMethod,
     Dependency,
     DistinctCount,
@@ -20,6 +23,7 @@ from dbldatagen_profiler.model import (
     Quantile,
     RangeConstraint,
     Relationship,
+    RelationshipConditioning,
     StringStats,
     TableProfile,
     ValueFrequency,
@@ -82,6 +86,57 @@ def test_fk_integrity_partial_coverage_and_fanout(spark: SparkSession) -> None:
     assert children.join(parents, children.parent_id == parents.id, "left_anti").count() == 200
     assert float(np.mean(counts)) == pytest.approx(8, abs=0.01)
     assert float(np.median(counts)) == pytest.approx(8, abs=2)
+
+
+def test_parent_conditioning_controls_fanout_and_child_category(spark: SparkSession) -> None:
+    category = StringStats(
+        top_values=[ValueFrequency(value="A", frequency=0.5), ValueFrequency(value="B", frequency=0.5)]
+    )
+    kind = StringStats(top_values=[ValueFrequency(value="x", frequency=0.5), ValueFrequency(value="y", frequency=0.5)])
+    parent = TableProfile(
+        name="parent",
+        row_count=100,
+        columns=[column("id", LogicalType.INT64), column("segment", LogicalType.STRING, string=category)],
+        primary_key=KeyCandidate(columns=["id"], confidence=1),
+    )
+    child = TableProfile(
+        name="child",
+        row_count=500,
+        columns=[column("parent_id", LogicalType.INT64), column("kind", LogicalType.STRING, string=kind)],
+    )
+    cells = [
+        ConditioningCell(
+            parent_value="A",
+            parent_count=50,
+            fan_out=FanOutStats(min=8, max=8, mean=8),
+            child_values=[ConditionedValue(value="x", count=400)],
+        ),
+        ConditioningCell(
+            parent_value="B",
+            parent_count=50,
+            fan_out=FanOutStats(min=2, max=2, mean=2),
+            child_values=[ConditionedValue(value="y", count=100)],
+        ),
+    ]
+    relationship = Relationship(
+        child_table="child",
+        child_columns=["parent_id"],
+        parent_table="parent",
+        parent_columns=["id"],
+        coverage=1,
+        conditioning=RelationshipConditioning(parent_column="segment", child_column="kind", cells=cells),
+    )
+    configured = profile(parent, child).model_copy(update={"relationships": [relationship]})
+
+    result = sample(configured, spark, seed=28)
+    joined = result.tables["child"].join(result.tables["parent"], F.col("parent_id") == F.col("id"))
+    counts = {(row.segment, row.kind): row["count"] for row in joined.groupBy("segment", "kind").count().collect()}
+
+    assert counts == {("A", "x"): 400, ("B", "y"): 100}
+    report = result.report.columns["child.parent_id"]
+    assert "relationship.conditioning.fan_out" in report.used
+    assert "relationship.conditioning.fan_out.discretized" in report.approximated
+    assert "relationship.conditioning.child_values" in result.report.columns["child.kind"].used
 
 
 def test_range_enumeration_and_comparison_constraints_hold(spark: SparkSession) -> None:
