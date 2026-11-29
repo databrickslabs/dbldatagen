@@ -23,6 +23,7 @@ from dbldatagen_profiler.model import (
     Cardinality,
     ColumnProfile,
     ComparisonConstraint,
+    ConditionedFanOutStats,
     ConditioningCell,
     DependenceMethod,
     EnumerationConstraint,
@@ -63,8 +64,13 @@ def sample(profile: Profile, spark: SparkSession, *, seed: int, scale: float = 1
         count = round(table.row_count * scale)
         candidate_count = count * 4 if _expression_constraints(table) else count
         columns = _generate_table(table, candidate_count, seed, report)
-        _apply_constraints(table, columns, report)
-        _apply_relationships(table, columns, values, relationships, seed, report)
+        conditioned = any(r.child_table == table.name and r.conditioning is not None for r in relationships)
+        if conditioned:
+            _apply_relationships(table, columns, values, tables_by_name, relationships, seed, report)
+            _apply_constraints(table, columns, report)
+        else:
+            _apply_constraints(table, columns, report)
+            _apply_relationships(table, columns, values, tables_by_name, relationships, seed, report)
         protected = {
             name
             for relationship in relationships
@@ -565,6 +571,7 @@ def _apply_relationships(
     table: TableProfile,
     columns: dict[str, list[Any]],
     parent_values: dict[str, dict[str, list[Any]]],
+    table_profiles: dict[str, TableProfile],
     relationships: list[Relationship],
     seed: int,
     report: ReportBuilder,
@@ -591,10 +598,15 @@ def _apply_relationships(
         covered_positions = positions[:covered]
         uncovered_positions = positions[covered:]
         indexes, fanout_used = _fanout_indexes(covered, len(parents), relationship, rng)
+        conditioned_used = False
         parent_cells: list[ConditioningCell | None] | None = None
         if relationship.conditioning is not None:
-            parent_cells = _parent_conditioning_cells(relationship, parents, parent_values)
-            indexes, fanout_used = _conditioned_fanout_indexes(covered, parent_cells, relationship, rng)
+            parent_cells = _parent_conditioning_cells(
+                relationship, parents, parent_values, table_profiles[relationship.parent_table]
+            )
+            indexes, conditioned_used, fanout_used = _conditioned_fanout_indexes(
+                covered, parent_cells, relationship, rng
+            )
         if not parents:
             for child_name in relationship.child_columns:
                 report.add(f"{table.name}.{child_name}", "unmet", "relationship.parent_key")
@@ -608,7 +620,7 @@ def _apply_relationships(
                 report.add(path, "used" if fanout_used else "ignored", "relationship.fan_out")
                 if fanout_used:
                     report.add(path, "approximated", "relationship.fan_out.discretized")
-            if relationship.conditioning is not None:
+            if conditioned_used:
                 report.add(path, "used", "relationship.conditioning.fan_out")
                 report.add(path, "approximated", "relationship.conditioning.fan_out.discretized")
         _apply_conditioned_child(table, columns, relationship, covered_positions, indexes, parent_cells, rng, report)
@@ -619,6 +631,7 @@ def _parent_conditioning_cells(
     relationship: Relationship,
     parents: list[tuple[Any, ...]],
     parent_values: dict[str, dict[str, list[Any]]],
+    parent_profile: TableProfile,
 ) -> list[ConditioningCell | None]:
     conditioning = relationship.conditioning
     assert conditioning is not None
@@ -626,18 +639,27 @@ def _parent_conditioning_cells(
     keys = zip(*(parent_columns[name] for name in relationship.parent_columns), strict=True)
     attributes = parent_columns[conditioning.parent_column]
     attribute_by_key = dict(zip(keys, attributes, strict=True))
-    return [_conditioning_cell(attribute_by_key[parent], conditioning.cells) for parent in parents]
+    column = next(item for item in parent_profile.columns if item.name == conditioning.parent_column)
+    histogram = column.numeric.histogram if column.numeric else None
+    last_edge = _literal(histogram.edges[-1], column) if histogram is not None else None
+    return [_conditioning_cell(attribute_by_key[parent], conditioning.cells, column, last_edge) for parent in parents]
 
 
-def _conditioning_cell(value: bool | int | float | str, cells: list[ConditioningCell]) -> ConditioningCell | None:
-    for index, cell in enumerate(cells):
-        if cell.parent_value is not None and value == cell.parent_value:
+def _conditioning_cell(
+    value: bool | int | float | str | Decimal | None,
+    cells: list[ConditioningCell],
+    column: ColumnProfile,
+    last_edge: bool | int | float | str | Decimal | None,
+) -> ConditioningCell | None:
+    if value is None:
+        return None
+    for cell in cells:
+        if cell.parent_value is not None and value == _literal(cell.parent_value, column):
             return cell
         if cell.parent_bin is not None:
-            upper_inclusive = index == len(cells) - 1
-            if cell.parent_bin.lower <= value < cell.parent_bin.upper or (
-                upper_inclusive and value == cell.parent_bin.upper
-            ):
+            lower = _literal(cell.parent_bin.lower, column)
+            upper = _literal(cell.parent_bin.upper, column)
+            if lower <= value < upper or (upper == last_edge and value == upper):
                 return cell
     return None
 
@@ -656,14 +678,27 @@ def _apply_conditioned_child(
     if conditioning is None or conditioning.child_column is None:
         return
     child_name = conditioning.child_column
-    for position, parent_index in zip(positions, indexes, strict=True):
-        cell = parent_cells[parent_index] if parent_cells is not None else None
-        if cell is not None and cell.child_values:
-            weights = np.asarray([value.count for value in cell.child_values], dtype=float)
-            columns[child_name][position] = cell.child_values[
-                int(rng.choice(len(weights), p=weights / weights.sum()))
-            ].value
-    report.add(f"{table.name}.{child_name}", "used", "relationship.conditioning.child_values")
+    applied = False
+    assert parent_cells is not None
+    for cell in relationship.conditioning.cells:
+        if not cell.child_values:
+            continue
+        eligible = [
+            position
+            for position, parent_index in zip(positions, indexes, strict=True)
+            if parent_cells[parent_index] is cell and columns[child_name][position] is not None
+        ]
+        if not eligible:
+            continue
+        weights = np.asarray([value.count for value in cell.child_values], dtype=float)
+        counts = rng.multinomial(len(eligible), _probabilities(weights))
+        draws = np.repeat(np.asarray([value.value for value in cell.child_values], dtype=object), counts)
+        rng.shuffle(draws)
+        for position, value in zip(eligible, draws.tolist(), strict=True):
+            columns[child_name][position] = value
+        applied = True
+    if applied:
+        report.add(f"{table.name}.{child_name}", "used", "relationship.conditioning.child_values")
 
 
 def _conditioned_fanout_indexes(
@@ -671,26 +706,28 @@ def _conditioned_fanout_indexes(
     cells: list[ConditioningCell | None],
     relationship: Relationship,
     rng: np.random.Generator,
-) -> tuple[np.ndarray, bool]:
+) -> tuple[np.ndarray, bool, bool]:
     if not cells:
-        return np.zeros(count, dtype=int), False
+        return np.zeros(count, dtype=int), False, False
     fallback = relationship.fan_out
-    stats = [cell.fan_out if cell is not None else fallback for cell in cells]
-    if any(item is None for item in stats):
-        weights = np.asarray([cell.fan_out.mean if cell is not None else 1.0 for cell in cells], dtype=float)
-        return rng.choice(len(cells), count, p=_probabilities(weights)), True
-    resolved = [item for item in stats if item is not None]
-    minimums = np.asarray([item.min for item in resolved], dtype=int)
-    maximums = np.asarray([item.max for item in resolved], dtype=int)
-    if not int(minimums.sum()) <= count <= int(maximums.sum()):
-        weights = np.asarray([item.mean for item in resolved], dtype=float)
-        return rng.choice(len(cells), count, p=_probabilities(weights)), True
-    raw = np.asarray([_draw_fanout(item, rng) for item in resolved])
-    counts = np.clip(np.rint(raw), minimums, maximums).astype(int)
-    _adjust_variable_counts(counts, count, minimums, maximums, rng)
-    indexes = np.repeat(np.arange(len(cells)), counts)
-    rng.shuffle(indexes)
-    return indexes, True
+    default = count / len(cells)
+    weights = np.asarray(
+        [
+            (
+                _draw_conditioned_fanout(cell.fan_out, rng)
+                if cell is not None
+                else (_draw_fanout(fallback, rng) if fallback is not None else default)
+            )
+            for cell in cells
+        ],
+        dtype=float,
+    )
+    indexes = rng.choice(len(cells), count, p=_probabilities(weights))
+    return (
+        indexes,
+        any(cell is not None for cell in cells),
+        fallback is not None and any(cell is None for cell in cells),
+    )
 
 
 def _probabilities(weights: np.ndarray) -> np.ndarray:
@@ -705,6 +742,11 @@ def _draw_fanout(stats: FanOutStats, rng: np.random.Generator) -> float:
     if stats.stddev is not None:
         return float(rng.normal(stats.mean, stats.stddev))
     return float(stats.mean)
+
+
+def _draw_conditioned_fanout(stats: ConditionedFanOutStats, rng: np.random.Generator) -> float:
+    value = rng.normal(stats.mean, stats.stddev) if stats.stddev is not None else stats.mean
+    return max(0.0, float(value))
 
 
 def _adjust_variable_counts(

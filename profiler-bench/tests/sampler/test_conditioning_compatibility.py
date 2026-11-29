@@ -40,11 +40,13 @@ def _frozen_p14_apply_relationships(
     table: TableProfile,
     columns: dict[str, list[Any]],
     parent_values: dict[str, dict[str, list[Any]]],
+    table_profiles: dict[str, TableProfile],
     relationships: list[Relationship],
     seed: int,
     report: ReportBuilder,
 ) -> None:
     """Exact relationship implementation from the P1.4 sampler at 24267e9."""
+    del table_profiles
     for relationship in relationships:
         if relationship.child_table != table.name or relationship.parent_table not in parent_values:
             continue

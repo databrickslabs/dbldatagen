@@ -868,10 +868,18 @@ class ConditioningBin(_SpecModel):
 
 
 class ConditionedValue(_SpecModel):
-    """A child categorical value and its k-safe count within one conditioning cell."""
+    """A child categorical value with k-safe child and distinct-parent counts."""
 
     value: Scalar
     count: Count
+    parent_count: Count
+
+
+class ConditionedFanOutStats(_SpecModel):
+    """Privacy-safe fan-out moments for the parents in one conditioning cell."""
+
+    mean: Annotated[float, Field(ge=0.0)]
+    stddev: Annotated[float, Field(ge=0.0)] | None = None
 
 
 class ConditioningCell(_SpecModel):
@@ -880,7 +888,7 @@ class ConditioningCell(_SpecModel):
     parent_value: Scalar | None = None
     parent_bin: ConditioningBin | None = None
     parent_count: Count
-    fan_out: FanOutStats
+    fan_out: ConditionedFanOutStats
     child_values: list[ConditionedValue] | None = None
 
     @model_validator(mode="after")
@@ -911,6 +919,7 @@ class Relationship(_SpecModel):
         coverage: Fraction of non-null child keys that match a parent key.
         confidence: Optional confidence that the relationship is a true foreign key, in [0, 1].
         fan_out: Optional distribution of child rows per parent key.
+        conditioning: Optional k-safe parent-conditioned fan-out moments and child categorical counts.
     """
 
     child_table: str
@@ -1068,7 +1077,9 @@ class Profile(_SpecModel):
             if selector in seen:
                 raise ValueError("relationship conditioning repeats a parent cell")
             seen.add(selector)
-            _check_conditioning_cell(cell, parent, child, top_values, published_bins, child_top_values, k)
+            _check_conditioning_cell(cell, parent, child, top_values, published_bins, child_top_values, self.privacy, k)
+        if sum(cell.parent_count for cell in conditioning.cells) > tables[rel.parent_table].row_count:
+            raise ValueError("relationship conditioning parent counts exceed the parent table row count")
 
     @model_validator(mode="after")
     def _check_privacy(self) -> Profile:
@@ -1091,6 +1102,7 @@ def _check_conditioning_cell(
     top_values: set[str],
     published_bins: set[tuple[Scalar, Scalar]],
     child_top_values: set[str],
+    policy: PrivacyPolicy,
     k: int,
 ) -> None:
     if cell.parent_count < k:
@@ -1106,15 +1118,33 @@ def _check_conditioning_cell(
             raise ValueError("relationship conditioning parent bin is not a published histogram bin")
     if cell.child_values is None:
         return
+    _check_conditioned_values(cell, child, child_top_values, policy, k)
+
+
+def _check_conditioned_values(
+    cell: ConditioningCell,
+    child: ColumnProfile | None,
+    child_top_values: set[str],
+    policy: PrivacyPolicy,
+    k: int,
+) -> None:
+    assert cell.child_values is not None
     if child is None:
         raise ValueError("relationship conditioning child_values require child_column")
+    sensitivity = child.semantic.sensitivity if child.semantic is not None else None
+    if policy.enumerations == ValueTreatment.SUPPRESSED:
+        raise ValueError("relationship conditioning child values are forbidden when enumerations are suppressed")
+    if sensitivity in {Sensitivity.FREE_TEXT, Sensitivity.DIRECT_IDENTIFIER, Sensitivity.SECRET}:
+        raise ValueError("relationship conditioning child values are forbidden for sensitive or free-text columns")
     values = [item.value for item in cell.child_values]
     check_literals(child, values, "relationship conditioning child values")
     if len(set(values)) != len(values):
         raise ValueError("relationship conditioning repeats a child value")
-    if any(item.count < k for item in cell.child_values):
-        raise ValueError(f"relationship conditioning child cell covers fewer than {k} rows")
-    if child_top_values and any(value not in child_top_values for value in values):
+    if any(item.count < k or item.parent_count < k for item in cell.child_values):
+        raise ValueError(f"relationship conditioning child cell covers fewer than {k} children or distinct parents")
+    if any(item.parent_count > cell.parent_count for item in cell.child_values):
+        raise ValueError("relationship conditioning child parent count exceeds its conditioning cell")
+    if any(value not in child_top_values for value in values):
         raise ValueError("relationship conditioning child value is not published in top_values")
 
 

@@ -253,8 +253,36 @@
       "title": "ComparisonConstraint",
       "type": "object"
     },
+    "ConditionedFanOutStats": {
+      "description": "Privacy-safe fan-out moments for the parents in one conditioning cell.",
+      "properties": {
+        "mean": {
+          "minimum": 0.0,
+          "title": "Mean",
+          "type": "number"
+        },
+        "stddev": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stddev"
+        }
+      },
+      "required": [
+        "mean"
+      ],
+      "title": "ConditionedFanOutStats",
+      "type": "object"
+    },
     "ConditionedValue": {
-      "description": "A child categorical value and its k-safe count within one conditioning cell.",
+      "description": "A child categorical value with k-safe child and distinct-parent counts.",
       "properties": {
         "value": {
           "anyOf": [
@@ -277,11 +305,17 @@
           "minimum": 0,
           "title": "Count",
           "type": "integer"
+        },
+        "parent_count": {
+          "minimum": 0,
+          "title": "Parent Count",
+          "type": "integer"
         }
       },
       "required": [
         "value",
-        "count"
+        "count",
+        "parent_count"
       ],
       "title": "ConditionedValue",
       "type": "object"
@@ -372,7 +406,7 @@
           "type": "integer"
         },
         "fan_out": {
-          "$ref": "#/$defs/FanOutStats"
+          "$ref": "#/$defs/ConditionedFanOutStats"
         },
         "child_values": {
           "anyOf": [
@@ -1131,7 +1165,7 @@
       "type": "object"
     },
     "Relationship": {
-      "description": "Foreign key from child columns to parent key columns.\n\nAttributes:\n    child_table: Table that holds the foreign key.\n    child_columns: Foreign key columns, in order.\n    parent_table: Referenced table.\n    parent_columns: Referenced key columns, matched to `child_columns` by position.\n    coverage: Fraction of non-null child keys that match a parent key.\n    confidence: Optional confidence that the relationship is a true foreign key, in [0, 1].\n    fan_out: Optional distribution of child rows per parent key.",
+      "description": "Foreign key from child columns to parent key columns.\n\nAttributes:\n    child_table: Table that holds the foreign key.\n    child_columns: Foreign key columns, in order.\n    parent_table: Referenced table.\n    parent_columns: Referenced key columns, matched to `child_columns` by position.\n    coverage: Fraction of non-null child keys that match a parent key.\n    confidence: Optional confidence that the relationship is a true foreign key, in [0, 1].\n    fan_out: Optional distribution of child rows per parent key.\n    conditioning: Optional k-safe parent-conditioned fan-out moments and child categorical counts.",
       "properties": {
         "child_table": {
           "title": "Child Table",
