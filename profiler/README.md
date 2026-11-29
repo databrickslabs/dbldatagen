@@ -145,14 +145,16 @@ A profile contains:
   must tie the child column to the parent key or table (`customer_id` for `customers`, a shared `_sk` stem); bare
   `id`/`key` columns never match across tables. At most 16 key candidates are checked per table.
 - `relationships[].conditioning`: for each discovered foreign key, the Spark engine scores up to 8 parent columns whose
-  values the parent already publishes (string `top_values` or integer histogram bins) and keeps the one that best
-  explains fan-out (share of fan-out variance explained) or a child categorical (child-weighted total-variation
-  distance), if either reaches 0.01. One grouped Spark aggregate per relationship computes every candidate. Each cell
-  covers at least `privacy.min_value_count` parents and always carries the mean fan-out; `contributing_parents` and
-  `stddev` are added only when at least `2 * min_value_count` parents in the cell have children and no single parent
-  holds more than half of the cell's children. Child values (up to 8 published child categoricals are scored) need
-  `min_value_count` child rows and distinct parents, must be published child `top_values`, and are kept for a cell only
-  when they cover at least 90% of its non-null children.
+  values the parent already publishes (string `top_values` or integer histogram bins) and up to 8 published child
+  categoricals, in one grouped Spark aggregate per relationship. It keeps the parent column with the largest effect
+  that passes a test at the 0.001 level: one-way ANOVA of `log1p(fan-out)` across cells, or chi-square of the child
+  categorical's distinct-parent counts across cells. The log scale and parent counts keep a few heavy parents from
+  passing as an attribute effect. Each cell covers at least `privacy.min_value_count` parents and carries the mean
+  fan-out. A cell is dropped, and its parents fall back to the global fan-out, when fewer than `min_value_count` of
+  its parents have children or one parent holds more than half of its children. `contributing_parents` and `stddev`
+  are added only when at least `2 * min_value_count` parents in the cell have children. Child values need
+  `min_value_count` child rows and distinct parents, must be published child `top_values`, and are kept for a cell
+  only when they cover at least 90% of its non-null children.
 - `dependencies`: the Spark engine computes Pearson correlation for at most 64 top-level numeric/temporal pairs in a
   separate aggregate: one additional Spark job per table when candidate pairs exist, with at most 128 expressions.
   Keeping those expressions out of the marginal aggregate prevents wide tables from exhausting the driver. Pairs are

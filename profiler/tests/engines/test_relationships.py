@@ -101,26 +101,24 @@ def test_conditioning_is_deterministic(spark: SparkSession) -> None:
     assert [r.model_dump() for r in first.relationships or []] == [r.model_dump() for r in second.relationships or []]
 
 
-def test_skewed_cells_publish_only_the_mean(spark: SparkSession) -> None:
-    customers = spark.createDataFrame([(i, 1 + i % 2) for i in range(20)], "customer_id long, tier int")
-    rows = [(n, 0) for n in range(30)] + [(30 + n, c) for n, c in enumerate(range(2, 20, 2))]
-    rows += [(100 + n, c) for n, c in enumerate(range(1, 20, 2)) for _ in range(6)]
-    orders = spark.createDataFrame(rows, "order_id long, customer_id long")
+def test_dominated_and_sparse_cells_are_dropped(spark: SparkSession) -> None:
+    customers = spark.createDataFrame([(i, 1 + i % 3) for i in range(30)], "customer_id long, tier int")
+    dominated = [0] * 30 + [3, 6, 9, 12, 15, 18, 21, 24, 27]
+    even = [c for c in range(1, 30, 3) for _ in range(6)]
+    sparse = [c for c in (2, 5, 8) for _ in range(2)]
+    orders = spark.createDataFrame(list(enumerate(dominated + even + sparse)), "order_id long, customer_id long")
 
     profile = _profile(spark, customers=customers, orders=orders)
 
     (relationship,) = profile.relationships or []
-    assert relationship.conditioning is not None
-    cells = {
-        int(str(cell.parent_bin.lower)) if cell.parent_bin else 0: cell for cell in relationship.conditioning.cells
-    }
-    skewed = cells[min(cells)]
-    assert skewed.fan_out.mean == pytest.approx(39 / 10)
-    assert skewed.fan_out.contributing_parents is None
-    assert skewed.fan_out.stddev is None
-    even = cells[max(cells)]
-    assert even.fan_out.contributing_parents == 10
-    assert even.fan_out.stddev is not None
+    conditioning = relationship.conditioning
+    assert conditioning is not None
+    (cell,) = conditioning.cells
+    assert cell.parent_bin is not None and str(cell.parent_bin.lower) == "2"
+    assert cell.parent_count == 10
+    assert cell.fan_out.mean == 6.0
+    assert cell.fan_out.contributing_parents == 10
+    assert cell.fan_out.stddev == 0.0
 
 
 def _with_top_values(table: TableProfile, column: str, values: list[str]) -> TableProfile:

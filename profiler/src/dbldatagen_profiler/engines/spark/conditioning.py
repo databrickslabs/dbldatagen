@@ -6,8 +6,9 @@ significance test at the 0.001 level: one-way ANOVA of `log1p(fan-out)` across c
 categorical's distinct-parent counts across cells. The log scale and parent counts keep a few heavy parents from
 passing as an attribute effect. All statistics come from one Spark aggregate per relationship. Every published cell covers at
 least `privacy.min_value_count` parents; child values cover at least that many child rows and distinct parents.
-`contributing_parents` and `stddev` are published only when at least `2 * k` parents in the cell have children and
-no single parent holds more than half of the cell's children.
+A cell is dropped (its parents fall back to the global fan-out) when fewer than `k` of its parents have children or
+one parent holds more than half of its children. `contributing_parents` and `stddev` are published only when at least
+`2 * k` parents in the cell have children.
 """
 
 from __future__ import annotations
@@ -258,7 +259,7 @@ def _choose(
     best: tuple[float, int, int | None] | None = None
     for index in range(len(parents)):
         cells = fan.get(index, {})
-        if not any(label is not None and cell.parents >= k for label, cell in cells.items()):
+        if not any(label is not None and _publishable(cell, k) for label, cell in cells.items()):
             continue
         child_scores = [(_child_effect(counts.get((index, j), {})), j) for j in range(len(children))]
         child_score, child_index = max(child_scores, key=lambda item: (item[0], -item[1]), default=(0.0, None))
@@ -274,7 +275,7 @@ def _choose(
     published = []
     for selector, label in zip(candidate.selectors, candidate.labels, strict=True):
         cell = fan[index].get(label)
-        if cell is None or cell.parents < k:
+        if cell is None or not _publishable(cell, k):
             continue
         values = _child_values(child_counts.get(label, {}), cell.parents, k) if child else None
         published.append(_cell(candidate, selector, cell, values, k))
@@ -347,6 +348,11 @@ def _child_values(values: dict[str | None, tuple[int, int]], parents: int, k: in
     return kept
 
 
+def _publishable(cell: _Cell, k: int) -> bool:
+    """Returns whether a cell covers k parents, k of them with children, and no parent dominates its children."""
+    return cell.parents >= k and cell.contributors >= k and cell.largest <= _MAX_PARENT_SHARE * cell.children
+
+
 def _cell(
     candidate: _Candidate,
     selector: str | tuple[Scalar, Scalar],
@@ -355,8 +361,7 @@ def _cell(
     k: int,
 ) -> ConditioningCell:
     mean = cell.children / cell.parents
-    spread = cell.largest <= _MAX_PARENT_SHARE * cell.children
-    detailed = cell.contributors >= 2 * k and spread and cell.parents > 1
+    detailed = cell.contributors >= 2 * k and cell.parents > 1
     variance = (
         max(0.0, (cell.squares - cell.children * cell.children / cell.parents) / (cell.parents - 1))
         if detailed
