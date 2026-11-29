@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
@@ -542,6 +543,142 @@ def test_generalized_sensitive_pattern_and_shared_sku_literal_pass(
     broad = _with_patterns(broad, "products", "sku", [r"[A-Z]{3}-\d{4}"])
     score = score_privacy(real, _independent(spark), broad, materialize("retail", "xs", 0).manifest)
     assert score.passed, [c for c in score.checks if not c.passed]
+
+
+def _country_counts(real: dict[str, DataFrame]) -> dict[str, int]:
+    return {r["country"]: int(r["count"]) for r in real["customers"].groupBy("country").count().collect()}
+
+
+def _status_counts(real: dict[str, DataFrame]) -> dict[str, int]:
+    return {r["status"]: int(r["count"]) for r in real["orders"].groupBy("status").count().collect()}
+
+
+def _with_conditioning(profile: Profile, real: dict[str, DataFrame]) -> Profile:
+    """Returns a profile with k-safe orders→customers conditioning on country/status."""
+    data = profile.model_dump(mode="json")
+    countries = _country_counts(real)
+    statuses = _status_counts(real)
+    k = profile.privacy.min_value_count
+    customers = next(t for t in data["tables"] if t["name"] == "customers")
+    orders = next(t for t in data["tables"] if t["name"] == "orders")
+    country_col = next(c for c in customers["columns"] if c["name"] == "country")
+    status_col = next(c for c in orders["columns"] if c["name"] == "status")
+    chosen_country = next(v for v, c in sorted(countries.items(), key=lambda item: -item[1]) if c >= k)
+    chosen_status = next(v for v, c in sorted(statuses.items(), key=lambda item: -item[1]) if c >= k)
+    country_n = countries[chosen_country]
+    status_n = statuses[chosen_status]
+    country_col["string"] = {
+        **(country_col.get("string") or {}),
+        "top_values": [{"value": chosen_country, "frequency": country_n / customers["row_count"]}],
+    }
+    status_col["string"] = {
+        **(status_col.get("string") or {}),
+        "top_values": [{"value": chosen_status, "frequency": status_n / orders["row_count"]}],
+    }
+    data["relationships"] = [
+        {
+            "child_table": "orders",
+            "child_columns": ["customer_id"],
+            "parent_table": "customers",
+            "parent_columns": ["customer_id"],
+            "coverage": 1.0,
+            "conditioning": {
+                "parent_column": "country",
+                "child_column": "status",
+                "cells": [
+                    {
+                        "parent_value": chosen_country,
+                        "parent_count": country_n,
+                        "fan_out": {"mean": 2.0, "contributing_parents": country_n, "stddev": 0.5},
+                        "child_values": [{"value": chosen_status, "count": status_n, "parent_count": country_n}],
+                    }
+                ],
+            },
+        }
+    ]
+    return Profile.model_validate(data)
+
+
+def test_safe_conditioning_passes_privacy_guard(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    conditioned = _with_conditioning(profile, real)
+    assert privacy._unexpected_profile_strings(conditioned, real) == {}
+    dump = conditioned.model_dump(mode="json")
+    structural = privacy._structural_paths(dump, real)
+    assert any(p.endswith(".conditioning.parent_column") for p in structural)
+    assert any(p.endswith(".conditioning.child_column") for p in structural)
+    assert not any(".parent_value" in p or ".child_values[" in p for p in structural)
+    score = score_privacy(real, _independent(spark), conditioned, materialize("retail", "xs", 0).manifest)
+    assert score.passed, [c for c in score.checks if not c.passed]
+
+
+def test_conditioning_fake_column_fails_closed_strings(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    safe = _with_conditioning(profile, real)
+    data = safe.model_dump(mode="json")
+    data["relationships"][0]["conditioning"]["parent_column"] = "not_a_real_column"
+    unexpected = privacy._unexpected_profile_strings(safe, real, data=data)
+    assert unexpected["unexpected_profile_string"] >= 1.0
+    assert any(
+        key.endswith(".conditioning.parent_column")
+        for key in unexpected
+        if key.startswith("unexpected_profile_string:")
+    )
+    structural = privacy._structural_paths(data, real)
+    assert not any(p.endswith(".conditioning.parent_column") for p in structural)
+
+
+def test_conditioning_planted_sensitive_value_fails(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    email = real["customers"].orderBy("customer_id").collect()[0]["email"]
+    data = _with_conditioning(profile, real).model_dump(mode="json")
+    cell = data["relationships"][0]["conditioning"]["cells"][0]
+    cell["parent_value"] = email
+    customers = next(t for t in data["tables"] if t["name"] == "customers")
+    country = next(c for c in customers["columns"] if c["name"] == "country")
+    country["string"]["top_values"] = [{"value": email, "frequency": 1.0}]
+    leaky = Profile.model_validate(data)
+    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    detail = {c.name: c for c in score.checks}
+    assert not detail["profile.sensitive_value_leaks"].passed
+    assert not score.passed
+
+
+def test_conditioning_sub_k_cell_fails_k_threshold(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    data = _with_conditioning(profile, real).model_dump(mode="json")
+    customers = next(t for t in data["tables"] if t["name"] == "customers")
+    country = next(c for c in customers["columns"] if c["name"] == "country")
+    rare = "ZZ"
+    k = profile.privacy.min_value_count
+    country["string"]["top_values"] = [{"value": rare, "frequency": max(k, 10) / customers["row_count"]}]
+    cell = data["relationships"][0]["conditioning"]["cells"][0]
+    cell["parent_value"] = rare
+    cell["parent_count"] = k
+    cell["fan_out"]["contributing_parents"] = k
+    cell["child_values"][0]["parent_count"] = k
+    planted = real["customers"].withColumn(
+        "country",
+        F.when(F.row_number().over(Window.orderBy("customer_id")) == 1, F.lit(rare)).otherwise(F.col("country")),
+    )
+    frames = {**real, "customers": planted}
+    leaky = Profile.model_validate(data)
+    score = score_privacy(frames, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    detail = {c.name: c for c in score.checks}
+    assert not detail["profile.k_threshold"].passed
+    assert any("conditioning" in key for key in detail["profile.k_threshold"].detail)
+    assert not score.passed
+
+
+def test_conditioning_unpublished_value_fails_validation(real: dict[str, DataFrame], profile: Profile) -> None:
+    data = _with_conditioning(profile, real).model_dump(mode="json")
+    data["relationships"][0]["conditioning"]["cells"][0]["parent_value"] = "unpublished-country"
+    with pytest.raises(ValidationError):
+        Profile.model_validate(data)
 
 
 def test_dcr_collects_full_synth_rows_before_projecting(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
