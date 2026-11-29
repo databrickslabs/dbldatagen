@@ -17,8 +17,8 @@ REPO = Path(__file__).resolve().parents[3]
 RSI_LOG = REPO / "profiler" / "rsi" / "tools" / "rsi_log.py"
 
 
-def test_results_layout_and_benchmark_entry(tmp_path: Path) -> None:
-    experiment = tmp_path / "exp-layout"
+def test_results_layout_and_benchmark_entry(local_tmp_path: Path) -> None:
+    experiment = local_tmp_path / "exp-layout"
     samples = experiment / "samples"
     samples.mkdir(parents=True)
     run = {
@@ -101,7 +101,7 @@ def test_results_layout_and_benchmark_entry(tmp_path: Path) -> None:
     assert entry["kind"] == "benchmark"
     assert isinstance(entry["summary_metrics"], dict)
 
-    _assert_appendable(tmp_path, entry)
+    _assert_appendable(local_tmp_path, entry)
 
 
 def test_build_benchmark_entry_fields() -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -20,7 +21,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--harness-wheel", required=True)
     parser.add_argument("--repo-root", type=Path, required=True)
     parser.add_argument("--package", choices=("profiler", "profiler-bench"), required=True)
+    parser.add_argument("--pytest-targets", default="tests")
     args = parser.parse_args(argv)
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-deps",
+            "--force-reinstall",
+            args.profiler_wheel,
+            args.harness_wheel,
+        ],
+        check=True,
+    )
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     sys.dont_write_bytecode = True
     spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
@@ -37,7 +52,20 @@ def main(argv: list[str] | None = None) -> int:
     base_temp.parent.mkdir(parents=True, exist_ok=True)
     print(f"phase=pytest-start package={args.package}", flush=True)
     try:
-        result = int(pytest.main(["-p", "no:cacheprovider", "--basetemp", str(base_temp), "tests"]))
+        pytest_args = ["-p", "no:cacheprovider", "--basetemp", str(base_temp)]
+        if args.package == "profiler-bench":
+            pytest_args.extend(
+                [
+                    "-o",
+                    "filterwarnings="
+                    "error\n"
+                    "ignore::ImportWarning\n"
+                    "ignore:module 'sre_parse' is deprecated:DeprecationWarning\n"
+                    r"ignore:the load_module\(\) method is deprecated.*:DeprecationWarning",
+                ]
+            )
+        targets = [target for target in args.pytest_targets.split("|") if target]
+        result = int(pytest.main([*pytest_args, *targets]))
         print(f"phase=pytest-done package={args.package} result={result}", flush=True)
         return result
     finally:

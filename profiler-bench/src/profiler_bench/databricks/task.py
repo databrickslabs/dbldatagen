@@ -12,6 +12,8 @@ import json
 import os
 import resource
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -26,6 +28,14 @@ def _sha256(path: str) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _install_wheels(*wheels: str) -> None:
+    """Force-installs the declared wheels in this task's scoped Python environment."""
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", *wheels],
+        check=True,
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -279,6 +289,10 @@ def _evaluate(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    wheels = [args.harness_wheel]
+    if args.command == "run-build":
+        wheels.append(args.profiler_wheel)
+    _install_wheels(*wheels)
     spark = _spark()
     _clear_session(spark)
     try:

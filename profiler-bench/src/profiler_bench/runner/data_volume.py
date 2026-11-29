@@ -13,7 +13,7 @@ from typing import Any, cast
 from profiler_bench.catalog import DATASETS
 from profiler_bench.evaluate.evaluate import evaluate_experiment
 from profiler_bench.runner.identity import BuildIdentity, identify_build, identify_harness, machine_info
-from profiler_bench.runner.policy import load_policy
+from profiler_bench.runner.policy import load_policy, policy_file
 from profiler_bench.runner.scorer import FakeScorer, Scorer, try_real_scorer
 from profiler_bench.runner.subset import DEFAULT_FRACTIONS, DEFAULT_MAX_CLOSURE_ITERATIONS
 
@@ -397,7 +397,7 @@ def calibrate_targets(
             "calibrate-targets found no ok baseline f=1 relative_reconstruction scores "
             f"for datasets={list(run.get('datasets') or [])}"
         )
-    policy_path = base_policy or Path(__file__).resolve().parents[3] / "policies" / "data_volume.json"
+    policy_path = base_policy or policy_file("data_volume.json")
     if policy_path.is_file():
         policy = json.loads(policy_path.read_text())
     else:

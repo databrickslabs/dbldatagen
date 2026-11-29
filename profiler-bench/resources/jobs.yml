@@ -91,6 +91,9 @@ resources:
       parameters:
         - {name: profiler_wheel, default: ""}
         - {name: harness_wheel, default: ""}
+        - {name: profiler_repo_root, default: "${workspace.file_path}"}
+        - {name: profiler_pytest_targets, default: tests}
+        - {name: bench_pytest_targets, default: tests}
       tasks:
         - task_key: pytest_profiler
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
@@ -103,8 +106,9 @@ resources:
             parameters:
               - --profiler-wheel={{job.parameters.profiler_wheel}}
               - --harness-wheel={{job.parameters.harness_wheel}}
-              - --repo-root=${workspace.file_path}
+              - --repo-root={{job.parameters.profiler_repo_root}}
               - --package=profiler
+              - --pytest-targets={{job.parameters.profiler_pytest_targets}}
         - task_key: pytest_bench
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
@@ -116,4 +120,5 @@ resources:
               - --harness-wheel={{job.parameters.harness_wheel}}
               - --repo-root=${workspace.file_path}
               - --package=profiler-bench
+              - --pytest-targets={{job.parameters.bench_pytest_targets}}
 

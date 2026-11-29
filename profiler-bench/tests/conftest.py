@@ -1,3 +1,5 @@
+import shutil
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -6,6 +8,17 @@ from pyspark.sql import SparkSession
 
 from profiler_bench.catalog.real import REAL_CACHE_ENV
 from profiler_bench.catalog.store import CACHE_ENV
+
+
+@pytest.fixture
+def local_tmp_path() -> Iterator[Path]:
+    """Returns a driver-local POSIX path for tests that require seek or file locks."""
+    local_disk = Path("/local_disk0")
+    path = Path(tempfile.mkdtemp(prefix="profiler-bench-test-", dir=local_disk if local_disk.is_dir() else None))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 @pytest.fixture(scope="session", autouse=True)
