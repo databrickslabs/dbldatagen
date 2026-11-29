@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from itertools import combinations
-from math import isfinite
+from math import isfinite, sqrt
 from typing import Any
 
 import pyspark
@@ -15,7 +15,7 @@ from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
-from dbldatagen_profiler.engines.spark.conditioning import condition_relationships
+from dbldatagen_profiler.engines.spark.conditioning import condition_relationships, key_columns
 from dbldatagen_profiler.model import (
     SPEC_VERSION,
     BooleanStats,
@@ -381,38 +381,36 @@ def _singular_name(name: str) -> str:
 def _discover_relationships(
     tables: Mapping[str, DataFrame], profiles: list[TableProfile], privacy: PrivacyPolicy
 ) -> list[Relationship]:
-    """Discovers exact, type-compatible inclusion dependencies to verified keys."""
+    """Discovers exact, type-compatible inclusion dependencies to verified keys.
+
+    All name-matched child candidates of one parent key are verified in one Spark job.
+    """
     by_name = {table.name: table for table in profiles}
     relationships = []
-    for child_name, child_frame in tables.items():
-        child_profile = by_name[child_name]
-        child_types = {field.name: field.dataType for field in child_frame.schema.fields}
-        for parent_name, parent_frame in tables.items():
-            if parent_name == child_name:
-                continue
-            parent_profile = by_name[parent_name]
-            parent_types = {field.name: field.dataType for field in parent_frame.schema.fields}
-            parent_keys = ([parent_profile.primary_key] if parent_profile.primary_key else []) + (
-                parent_profile.unique_keys or []
-            )
-            for parent_key in parent_keys:
-                child_columns = _matching_child_columns(child_profile, parent_name, parent_key.columns)
-                if child_columns is None or not all(
+    for parent_name, parent_frame in tables.items():
+        parent_profile = by_name[parent_name]
+        parent_types = {field.name: field.dataType for field in parent_frame.schema.fields}
+        parent_keys = ([parent_profile.primary_key] if parent_profile.primary_key else []) + (
+            parent_profile.unique_keys or []
+        )
+        for parent_key in parent_keys:
+            candidates = []
+            for child_name, child_frame in tables.items():
+                if child_name == parent_name:
+                    continue
+                child_types = {field.name: field.dataType for field in child_frame.schema.fields}
+                child_columns = _matching_child_columns(by_name[child_name], parent_name, parent_key.columns)
+                if child_columns is not None and all(
                     _relationship_types_compatible(child_types[child], parent_types[parent])
                     for child, parent in zip(child_columns, parent_key.columns, strict=True)
                 ):
-                    continue
-                relationship = _verify_relationship(
-                    child_name,
-                    child_frame,
-                    child_columns,
-                    parent_name,
-                    parent_frame,
-                    parent_key.columns,
-                    privacy.min_value_count,
+                    candidates.append((child_name, child_columns))
+            if candidates:
+                relationships.extend(
+                    _verify_relationships(
+                        tables, candidates, parent_name, parent_key.columns, parent_profile.row_count, privacy
+                    )
                 )
-                if relationship is not None:
-                    relationships.append(relationship)
     relationships.sort(key=lambda rel: (rel.child_table, rel.child_columns, rel.parent_table, rel.parent_columns))
     return relationships
 
@@ -450,55 +448,77 @@ def _relationship_types_compatible(child: T.DataType, parent: T.DataType) -> boo
     return isinstance(child, integral) and isinstance(parent, integral)
 
 
-def _verify_relationship(
-    child_name: str,
-    child: DataFrame,
-    child_columns: list[str],
+def _verify_relationships(
+    tables: Mapping[str, DataFrame],
+    candidates: list[tuple[str, list[str]]],
     parent_name: str,
-    parent: DataFrame,
     parent_columns: list[str],
-    privacy_k: int,
-) -> Relationship | None:
-    child_key = F.struct(*(child[name] for name in child_columns))
-    parent_key = F.struct(*(parent[name] for name in parent_columns))
-    present = F.lit(True)
-    for name in child_columns:
-        present = present & child[name].isNotNull()
-    child_keys = child.where(present).select(child_key.alias("key"))
-    parent_keys = parent.select(parent_key.alias("key")).distinct()
-    non_null = child_keys.count()
-    if non_null == 0:
-        return None
-    unmatched = child_keys.join(parent_keys, "key", "left_anti").limit(1).count()
-    if unmatched:
-        return None
-    parent_count = parent_keys.count()
-    fan_out = None
-    if parent_count >= privacy_k:
-        counts = parent_keys.join(child_keys.groupBy("key").count(), "key", "left").fillna(0, subset=["count"])
-        row = counts.agg(
-            F.min("count").alias("min"),
-            F.max("count").alias("max"),
-            F.avg("count").alias("mean"),
-            F.stddev_samp("count").alias("stddev"),
-        ).first()
-        if row is None:
-            raise RuntimeError("Spark aggregate returned no row")
-        fan_out = FanOutStats(
-            min=int(row["min"]),
-            max=int(row["max"]),
-            mean=float(row["mean"]),
-            stddev=float(row["stddev"]) if row["stddev"] is not None else None,
+    parent_count: int,
+    privacy: PrivacyPolicy,
+) -> list[Relationship]:
+    """Verifies every candidate for one parent key in one Spark job; keeps exact, non-empty inclusions.
+
+    The parent key is a verified non-null unique key, so it has `parent_count` distinct values.
+    """
+    keys = [f"__k{index}" for index in range(len(parent_columns))]
+    tagged = []
+    for index, (child_name, child_columns) in enumerate(candidates):
+        child = tables[child_name]
+        present = F.lit(True)
+        for name in child_columns:
+            present = present & child[name].isNotNull()
+        tagged.append(child.where(present).select(F.lit(index).alias("cand"), *key_columns(child, child_columns, keys)))
+    union = tagged[0]
+    for frame in tagged[1:]:
+        union = union.unionByName(frame)
+    parent = tables[parent_name].select(*key_columns(tables[parent_name], parent_columns, keys), F.lit(1).alias("hit"))
+    matched = F.col("hit").isNotNull()
+    rows = (
+        union.groupBy("cand", *keys)
+        .agg(F.count(F.lit(1)).alias("n"))
+        .join(parent, keys, "left")
+        .groupBy("cand")
+        .agg(
+            F.sum("n").alias("rows"),
+            F.sum(F.when(~matched, F.col("n"))).alias("unmatched"),
+            F.count(F.when(matched, 1)).alias("keys"),
+            F.min(F.when(matched, F.col("n"))).alias("min"),
+            F.max(F.when(matched, F.col("n"))).alias("max"),
+            F.sum(F.when(matched, F.col("n") * F.col("n"))).alias("squares"),
         )
-    return Relationship(
-        child_table=child_name,
-        child_columns=child_columns,
-        parent_table=parent_name,
-        parent_columns=parent_columns,
-        coverage=1.0,
-        confidence=1.0,
-        fan_out=fan_out,
+        .collect()
     )
+    relationships = []
+    for row in sorted(rows, key=lambda item: item["cand"]):
+        if not row["rows"] or row["unmatched"]:
+            continue
+        child_name, child_columns = candidates[row["cand"]]
+        fan_out = None
+        if parent_count >= privacy.min_value_count:
+            children = int(row["rows"])
+            variance = (
+                (int(row["squares"]) - children * children / parent_count) / (parent_count - 1)
+                if parent_count > 1
+                else None
+            )
+            fan_out = FanOutStats(
+                min=int(row["min"]) if int(row["keys"]) == parent_count else 0,
+                max=int(row["max"]),
+                mean=children / parent_count,
+                stddev=sqrt(max(0.0, variance)) if variance is not None else None,
+            )
+        relationships.append(
+            Relationship(
+                child_table=child_name,
+                child_columns=child_columns,
+                parent_table=parent_name,
+                parent_columns=parent_columns,
+                coverage=1.0,
+                confidence=1.0,
+                fan_out=fan_out,
+            )
+        )
+    return relationships
 
 
 def _suppress_key_literals(tables: list[TableProfile], relationships: list[Relationship]) -> list[TableProfile]:

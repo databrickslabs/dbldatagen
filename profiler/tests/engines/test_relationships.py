@@ -1,12 +1,15 @@
 """Tests for key/FK discovery and parent-conditioned fan-out in the Spark engine."""
 
+import math
+from collections.abc import Callable
 from itertools import pairwise
 
 import pytest
 from pyspark.sql import DataFrame, SparkSession
 
+from dbldatagen_profiler.engines.spark import engine as spark_engine
 from dbldatagen_profiler.engines.spark import profile_tables
-from dbldatagen_profiler.engines.spark.conditioning import condition_relationships
+from dbldatagen_profiler.engines.spark.conditioning import condition_relationships, f_survival
 from dbldatagen_profiler.model import (
     PrivacyPolicy,
     Profile,
@@ -189,3 +192,63 @@ def test_heavy_parent_with_independent_attribute_is_not_conditioned(spark: Spark
 
     (relationship,) = profile.relationships or []
     assert relationship.conditioning is None
+
+
+@pytest.mark.parametrize(
+    ("statistic", "numerator", "denominator", "expected"),
+    [
+        (10.39, 2, 18, (1 + 2 * 10.39 / 18) ** -9),
+        (4.0, 5, 2, 1 - (20 / 22) ** 2.5),
+        (3.0, 1, 1, 1 - 2 / math.pi * math.atan(math.sqrt(3))),
+        (21.04, 1, 10, 0.001),
+        (6.9, 2, 10**6, math.exp(-6.9)),
+    ],
+)
+def test_f_survival_matches_known_values(statistic: float, numerator: int, denominator: int, expected: float) -> None:
+    assert f_survival(statistic, numerator, denominator) == pytest.approx(expected, rel=1e-3)
+
+
+def test_f_critical_values_at_the_significance_level() -> None:
+    assert f_survival(10.39, 2, 18) == pytest.approx(0.001, rel=1e-3)
+    assert f_survival(21.04, 1, 10) == pytest.approx(0.001, rel=1e-3)
+    assert f_survival(0.0, 3, 30) == 1.0
+
+
+def test_discovery_and_conditioning_batch_spark_actions(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    customers = _customers(spark)
+    orders = _orders(spark)
+    payments = spark.createDataFrame([(i, i % 60) for i in range(120)], "payment_id long, customer_id long")
+    refunds = spark.createDataFrame([(0, 999), (1, 1), (2, 1)], "refund_id long, customer_id long")
+    actions = {"count": 0}
+    frame_type = type(customers)
+    for method in ("collect", "count"):
+        original = getattr(frame_type, method)
+
+        def counted(
+            self: DataFrame, *args: object, _original: Callable[..., object] = original, **kwargs: object
+        ) -> object:
+            actions["count"] += 1
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(frame_type, method, counted)
+    phases: dict[str, int] = {}
+    for module, name in ((spark_engine, "_discover_relationships"), (spark_engine, "condition_relationships")):
+        original = getattr(module, name)
+
+        def measured(
+            *args: object, _original: Callable[..., object] = original, _name: str = name, **kwargs: object
+        ) -> object:
+            before = actions["count"]
+            result = _original(*args, **kwargs)
+            phases[_name] = actions["count"] - before
+            return result
+
+        monkeypatch.setattr(module, name, measured)
+
+    profile = _profile(spark, customers=customers, orders=orders, payments=payments, refunds=refunds)
+
+    assert {(r.child_table, r.parent_table) for r in profile.relationships or []} == {
+        ("orders", "customers"),
+        ("payments", "customers"),
+    }
+    assert phases == {"_discover_relationships": 1, "condition_relationships": 1}

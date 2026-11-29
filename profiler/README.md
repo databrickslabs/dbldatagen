@@ -143,11 +143,14 @@ A profile contains:
   inclusion dependencies are emitted; fan-out is omitted unless at least `privacy.min_value_count` parent keys support
   it. Exact numeric, temporal, and string literals are suppressed on discovered key and foreign-key columns. Names
   must tie the child column to the parent key or table (`customer_id` for `customers`, a shared `_sk` stem); bare
-  `id`/`key` columns never match across tables. At most 16 key candidates are checked per table.
+  `id`/`key` columns never match across tables. At most 16 key candidates are checked per table. Spark work: single-column
+  keys come from the profile's exact distinct counts (no job); composite candidates take one aggregate per table, and
+  only when no single-column key holds; all name-matched child candidates of one parent key are verified (inclusion,
+  coverage, fan-out) in one Spark action.
 - `relationships[].conditioning`: for each discovered foreign key, the Spark engine scores up to 8 parent columns whose
   values the parent already publishes (string `top_values` or integer histogram bins) and up to 8 published child
-  categoricals, in one grouped Spark aggregate per relationship. It keeps the parent column with the largest effect
-  that passes a test at the 0.001 level: one-way ANOVA of `log1p(fan-out)` across cells, or chi-square of the child
+  categoricals, in one grouped Spark action per parent key, shared by every relationship that references it. It keeps the parent column with the largest effect
+  that passes a test at the 0.001 level: one-way ANOVA (exact F test) of `log1p(fan-out)` across cells, or chi-square of the child
   categorical's distinct-parent counts across cells. The log scale and parent counts keep a few heavy parents from
   passing as an attribute effect. Each cell covers at least `privacy.min_value_count` parents and carries the mean
   fan-out. A cell is dropped, and its parents fall back to the global fan-out, when fewer than `min_value_count` of
