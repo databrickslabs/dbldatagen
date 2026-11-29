@@ -93,7 +93,6 @@ resources:
         - {name: harness_wheel, default: ""}
         - {name: profiler_repo_root, default: "${workspace.file_path}"}
         - {name: profiler_pytest_targets, default: tests}
-        - {name: bench_pytest_targets, default: tests}
       tasks:
         - task_key: pytest_profiler
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
@@ -120,5 +119,74 @@ resources:
               - --harness-wheel={{job.parameters.harness_wheel}}
               - --repo-root=${workspace.file_path}
               - --package=profiler-bench
-              - --pytest-targets={{job.parameters.bench_pytest_targets}}
+              - --pytest-targets=tests/evaluate|tests/fidelity
+        - task_key: pytest_bench_runner_fast_unit
+          depends_on: [{task_key: pytest_bench}]
+          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          timeout_seconds: 3600
+          libraries: *test_libraries
+          spark_python_task:
+            python_file: ../src/profiler_bench/databricks/test_task.py
+            parameters:
+              - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --harness-wheel={{job.parameters.harness_wheel}}
+              - --repo-root=${workspace.file_path}
+              - --package=profiler-bench
+              - --pytest-targets=tests/runner/test_fast_bench.py
+              - --pytest-filter=not (accuracy_run or speed_never or accuracy_cache_hit or non_accuracy_runs or environment_change or catalog_content_change or baseline_change or policy_change or gate_threshold_change or sample_count_change or no_baseline_cache or control_never or corrupt_cache or cli_no or parallel_)
+        - task_key: pytest_bench_runner_fast_experiment_a
+          depends_on: [{task_key: pytest_bench_runner_fast_unit}]
+          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          timeout_seconds: 3600
+          libraries: *test_libraries
+          spark_python_task:
+            python_file: ../src/profiler_bench/databricks/test_task.py
+            parameters:
+              - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --harness-wheel={{job.parameters.harness_wheel}}
+              - --repo-root=${workspace.file_path}
+              - --package=profiler-bench
+              - --pytest-targets=tests/runner/test_fast_bench.py
+              - --pytest-filter=accuracy_run or speed_never or accuracy_cache_hit or non_accuracy_runs or environment_change or catalog_content_change or baseline_change or policy_change
+        - task_key: pytest_bench_runner_fast_experiment_b
+          depends_on: [{task_key: pytest_bench_runner_fast_experiment_a}]
+          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          timeout_seconds: 3600
+          libraries: *test_libraries
+          spark_python_task:
+            python_file: ../src/profiler_bench/databricks/test_task.py
+            parameters:
+              - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --harness-wheel={{job.parameters.harness_wheel}}
+              - --repo-root=${workspace.file_path}
+              - --package=profiler-bench
+              - --pytest-targets=tests/runner/test_fast_bench.py
+              - --pytest-filter=gate_threshold_change or sample_count_change or no_baseline_cache or control_never or corrupt_cache or cli_no or parallel_
+        - task_key: pytest_bench_runner_rest
+          depends_on: [{task_key: pytest_bench_runner_fast_experiment_b}]
+          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          timeout_seconds: 3600
+          libraries: *test_libraries
+          spark_python_task:
+            python_file: ../src/profiler_bench/databricks/test_task.py
+            parameters:
+              - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --harness-wheel={{job.parameters.harness_wheel}}
+              - --repo-root=${workspace.file_path}
+              - --package=profiler-bench
+              - --pytest-targets=tests/runner
+              - --pytest-ignore=tests/runner/test_fast_bench.py
+        - task_key: pytest_bench_sampler_catalog
+          depends_on: [{task_key: pytest_bench_runner_rest}]
+          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          timeout_seconds: 3600
+          libraries: *test_libraries
+          spark_python_task:
+            python_file: ../src/profiler_bench/databricks/test_task.py
+            parameters:
+              - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --harness-wheel={{job.parameters.harness_wheel}}
+              - --repo-root=${workspace.file_path}
+              - --package=profiler-bench
+              - --pytest-targets=tests/sampler|tests/test_cli.py|tests/test_determinism.py|tests/test_manifest.py|tests/test_public.py|tests/test_real.py|tests/test_real_export.py|tests/test_real_split.py|tests/test_realized.py|tests/test_stats.py|tests/test_tiers.py|tests/test_truth.py
 

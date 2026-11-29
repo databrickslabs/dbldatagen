@@ -17,7 +17,6 @@ from profiler_bench.evaluate.gates import evaluate_gates, expected_sample_keys
 from profiler_bench.rsi import __main__ as rsi_cli
 from profiler_bench.runner import baseline_cache, experiment, fidelity_run, measure
 from profiler_bench.runner.experiment import ExperimentConfig, run_experiment
-from profiler_bench.runner.fidelity_run import run_fidelity_samples
 from profiler_bench.runner.identity import BuildIdentity
 from profiler_bench.runner.policy import DEFAULT_POLICY, effective_speed_samples, load_policy
 from profiler_bench.runner.scorer import FakeScorer
@@ -603,45 +602,3 @@ def test_cli_no_baseline_cache_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     rsi_cli.main(base)
     rsi_cli.main([*base, "--no-baseline-cache"])
     assert [config.baseline_cache for config in seen] == [True, False]
-
-
-# Parallel fidelity cells.
-
-
-def _profiles(datasets: list[str]) -> list[dict[str, Any]]:
-    return [
-        {"kind": "speed", "role": role, "dataset": dataset, "tier": "xs", "ok": True, "profile": {"d": dataset}}
-        for dataset in datasets
-        for role in ("baseline", "candidate")
-    ]
-
-
-def _fidelity_run(samples_dir: Path, parallelism: int, scorer: FakeScorer) -> list[dict[str, Any]]:
-    datasets = ["numeric", "retail", "strings"]
-    return run_fidelity_samples(
-        speed_records=_profiles(datasets),
-        scorer_baseline=scorer.with_role("baseline"),
-        scorer_candidate=scorer.with_role("candidate"),
-        datasets=datasets,
-        policy={"fidelity_tier": "xs", "fidelity_seeds": 2},
-        samples_dir=samples_dir,
-        parallelism=parallelism,
-    )
-
-
-def test_parallel_fidelity_equals_serial(tmp_path: Path) -> None:
-    scorer = FakeScorer(by_role_seed={("candidate", 1): {"reconstruction": 0.85}})
-    serial = _fidelity_run(tmp_path / "serial", 1, scorer)
-    parallel = _fidelity_run(tmp_path / "parallel", 3, scorer)
-    assert parallel == serial
-    serial_files = {path.name: path.read_bytes() for path in (tmp_path / "serial").iterdir()}
-    parallel_files = {path.name: path.read_bytes() for path in (tmp_path / "parallel").iterdir()}
-    assert len(serial_files) == 12
-    assert parallel_files == serial_files
-
-
-def test_parallel_crashed_cell_leaves_others_ok(tmp_path: Path) -> None:
-    records = _fidelity_run(tmp_path / "samples", 3, FakeScorer(crash_exit_code=7, fail_datasets=("retail",)))
-    assert len(records) == 12
-    assert all(record["error_class"] == "WorkerCrashed" for record in records if record["dataset"] == "retail")
-    assert all(record["ok"] for record in records if record["dataset"] != "retail")

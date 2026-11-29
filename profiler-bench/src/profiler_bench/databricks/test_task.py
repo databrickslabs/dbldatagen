@@ -22,6 +22,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", type=Path, required=True)
     parser.add_argument("--package", choices=("profiler", "profiler-bench"), required=True)
     parser.add_argument("--pytest-targets", default="tests")
+    parser.add_argument("--pytest-filter")
+    parser.add_argument("--pytest-ignore")
     args = parser.parse_args(argv)
     subprocess.run(
         [
@@ -52,7 +54,17 @@ def main(argv: list[str] | None = None) -> int:
     base_temp.parent.mkdir(parents=True, exist_ok=True)
     print(f"phase=pytest-start package={args.package}", flush=True)
     try:
-        pytest_args = ["-p", "no:cacheprovider", "--basetemp", str(base_temp)]
+        junit_path = base_temp.parent / f"{base_temp.name}.xml"
+        pytest_args = [
+            "-p",
+            "no:cacheprovider",
+            "-vv",
+            "-rf",
+            "--durations=20",
+            f"--junitxml={junit_path}",
+            "--basetemp",
+            str(base_temp),
+        ]
         if args.package == "profiler-bench":
             pytest_args.extend(
                 [
@@ -65,6 +77,10 @@ def main(argv: list[str] | None = None) -> int:
                 ]
             )
         targets = [target for target in args.pytest_targets.split("|") if target]
+        if args.pytest_filter:
+            pytest_args.extend(["-k", args.pytest_filter])
+        if args.pytest_ignore:
+            pytest_args.append(f"--ignore={args.pytest_ignore}")
         result = int(pytest.main([*pytest_args, *targets]))
         print(f"phase=pytest-done package={args.package} result={result}", flush=True)
         return result

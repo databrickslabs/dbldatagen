@@ -1,3 +1,5 @@
+import gc
+import os
 import shutil
 import tempfile
 from collections.abc import Iterator
@@ -8,6 +10,24 @@ from pyspark.sql import SparkSession
 
 from profiler_bench.catalog.real import REAL_CACHE_ENV
 from profiler_bench.catalog.store import CACHE_ENV
+
+
+@pytest.fixture(autouse=True)
+def release_databricks_test_state() -> Iterator[None]:
+    """Releases per-test Python and Spark state on the long-lived bundle cluster."""
+    yield
+    if not os.environ.get("DATABRICKS_RUNTIME_VERSION"):
+        return
+    session = SparkSession.getActiveSession()
+    if session is not None:
+        for query in session.streams.active:
+            query.stop()
+        session.streams.resetTerminated()
+        session.catalog.clearCache()
+        for table in session.catalog.listTables():
+            if table.isTemporary:
+                session.catalog.dropTempView(table.name)
+    gc.collect()
 
 
 @pytest.fixture
