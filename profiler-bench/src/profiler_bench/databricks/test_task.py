@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import uuid
-import venv
 from pathlib import Path
 
 import pytest
@@ -17,30 +16,21 @@ from IPython import get_ipython
 from pyspark.sql import SparkSession
 
 
-TASK_ENV_MARKER = "PROFILER_BENCH_TASK_ENV"
+TASK_SITE_ENV = "PROFILER_BENCH_TASK_SITE"
 
 
-def _run_in_task_environment(argv: list[str], *wheels: str) -> int | None:
-    if os.environ.get(TASK_ENV_MARKER) == "1":
-        return None
+def _activate_task_environment(*wheels: str) -> Path:
     root = Path("/local_disk0/profiler-bench-task-envs")
     root.mkdir(parents=True, exist_ok=True)
     environment = Path(tempfile.mkdtemp(prefix="tests-", dir=root))
-    try:
-        venv.EnvBuilder(with_pip=True, system_site_packages=True).create(environment)
-        python = environment / "bin" / "python"
-        subprocess.run(
-            [str(python), "-m", "pip", "install", "--no-deps", "--force-reinstall", *wheels],
-            check=True,
-        )
-        child_env = os.environ.copy()
-        child_env[TASK_ENV_MARKER] = "1"
-        child_env["PYTHONPATH"] = os.pathsep.join(
-            entry for entry in child_env.get("PYTHONPATH", "").split(os.pathsep) if "cluster_libraries" not in entry
-        )
-        return subprocess.run([str(python), str(Path(__file__).resolve()), *argv], env=child_env, check=False).returncode
-    finally:
-        shutil.rmtree(environment, ignore_errors=True)
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--target", str(environment), "--no-deps", *wheels],
+        check=True,
+    )
+    sys.path[:] = [entry for entry in sys.path if "cluster_libraries" not in entry]
+    sys.path.insert(0, str(environment))
+    os.environ[TASK_SITE_ENV] = str(environment)
+    return environment
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,9 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pytest-filter")
     parser.add_argument("--pytest-ignore")
     args = parser.parse_args(effective_argv)
-    child_result = _run_in_task_environment(effective_argv, args.profiler_wheel, args.harness_wheel)
-    if child_result is not None:
-        return child_result
+    task_environment = _activate_task_environment(args.profiler_wheel, args.harness_wheel)
     from profiler_bench.databricks.task import _verify_task_wheels  # noqa: PLC0415
 
     _verify_task_wheels(args.profiler_wheel, args.harness_wheel)
@@ -115,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
             if table.isTemporary:
                 spark.catalog.dropTempView(table.name)
         shutil.rmtree(base_temp, ignore_errors=True)
+        shutil.rmtree(task_environment, ignore_errors=True)
 
 
 if __name__ == "__main__":

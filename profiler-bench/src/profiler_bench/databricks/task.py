@@ -18,7 +18,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import venv
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -26,7 +25,7 @@ from urllib.parse import unquote, urlparse
 import pyarrow.parquet as pq
 
 
-TASK_ENV_MARKER = "PROFILER_BENCH_TASK_ENV"
+TASK_SITE_ENV = "PROFILER_BENCH_TASK_SITE"
 
 
 def _sha256(path: str) -> str:
@@ -37,28 +36,20 @@ def _sha256(path: str) -> str:
     return digest.hexdigest()
 
 
-def _run_in_task_environment(argv: list[str], *wheels: str) -> int | None:
-    """Re-executes the task in a disposable driver-local virtual environment."""
-    if os.environ.get(TASK_ENV_MARKER) == "1":
-        return None
+def _activate_task_environment(*wheels: str) -> Path:
+    """Installs wheels into an isolated target while retaining the live Spark process."""
     root = Path("/local_disk0/profiler-bench-task-envs")
     root.mkdir(parents=True, exist_ok=True)
     environment = Path(tempfile.mkdtemp(prefix="task-", dir=root))
-    try:
-        venv.EnvBuilder(with_pip=True, system_site_packages=True).create(environment)
-        python = environment / "bin" / "python"
-        subprocess.run(
-            [str(python), "-m", "pip", "install", "--no-deps", "--force-reinstall", *wheels],
-            check=True,
-        )
-        child_env = os.environ.copy()
-        child_env[TASK_ENV_MARKER] = "1"
-        child_env["PYTHONPATH"] = os.pathsep.join(
-            entry for entry in child_env.get("PYTHONPATH", "").split(os.pathsep) if "cluster_libraries" not in entry
-        )
-        return subprocess.run([str(python), str(Path(__file__).resolve()), *argv], env=child_env, check=False).returncode
-    finally:
-        shutil.rmtree(environment, ignore_errors=True)
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--target", str(environment), "--no-deps", *wheels],
+        check=True,
+    )
+    sys.path[:] = [entry for entry in sys.path if "cluster_libraries" not in entry]
+    sys.path.insert(0, str(environment))
+    os.environ[TASK_SITE_ENV] = str(environment)
+    importlib.invalidate_caches()
+    return environment
 
 
 def _verify_task_wheels(profiler_wheel: str, harness_wheel: str) -> None:
@@ -68,7 +59,10 @@ def _verify_task_wheels(profiler_wheel: str, harness_wheel: str) -> None:
         "dbldatagen-profiler": ("dbldatagen_profiler", profiler_wheel),
         "dbldatagen-profiler-bench": ("profiler_bench", harness_wheel),
     }
-    environment = Path(sys.prefix).resolve()
+    environment_text = os.environ.get(TASK_SITE_ENV)
+    if not environment_text:
+        raise RuntimeError("task package target was not activated")
+    environment = Path(environment_text).resolve()
     for distribution_name, (module_name, wheel) in expected.items():
         module = importlib.import_module(module_name)
         module_file = getattr(module, "__file__", None)
@@ -516,9 +510,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command != "run-fidelity-cell"
         else (args.baseline_profiler_wheel if args.role == "baseline" else args.candidate_profiler_wheel)
     )
-    child_result = _run_in_task_environment(effective_argv, profiler_wheel, args.harness_wheel)
-    if child_result is not None:
-        return child_result
+    task_environment = _activate_task_environment(profiler_wheel, args.harness_wheel)
     _verify_task_wheels(profiler_wheel, args.harness_wheel)
     spark = _spark()
     _clear_session(spark)
@@ -530,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
         return _evaluate(args)
     finally:
         _clear_session(spark)
+        shutil.rmtree(task_environment, ignore_errors=True)
 
 
 if __name__ == "__main__":
