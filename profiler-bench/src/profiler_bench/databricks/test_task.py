@@ -27,7 +27,6 @@ def _activate_task_environment(*wheels: str) -> Path:
         [sys.executable, "-m", "pip", "install", "--target", str(environment), "--no-deps", *wheels],
         check=True,
     )
-    sys.path[:] = [entry for entry in sys.path if "cluster_libraries" not in entry]
     sys.path.insert(0, str(environment))
     os.environ[TASK_SITE_ENV] = str(environment)
     return environment
