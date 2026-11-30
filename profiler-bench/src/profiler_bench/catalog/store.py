@@ -160,7 +160,13 @@ def write_instance(
         directory.mkdir()
         bounds = np.linspace(0, table.num_rows, spec.files + 1).astype(int)
         for part, (start, stop) in enumerate(pairwise(bounds)):
-            pq.write_table(table.slice(start, stop - start), directory / f"part-{part:05d}.parquet", compression="zstd")
+            pq.write_table(
+                table.slice(start, stop - start),
+                directory / f"part-{part:05d}.parquet",
+                compression="zstd",
+                coerce_timestamps="us",
+                allow_truncated_timestamps=False,
+            )
     (path / MANIFEST_FILE).write_text(truth.model_dump_json(indent=2) + "\n", encoding="utf-8")
     hashes = {name: table_hash(tables[name]) for name in sorted(tables)}
     seeds = {"structure_seed": truth.structure_seed, "sample_seed": sample_seed}
