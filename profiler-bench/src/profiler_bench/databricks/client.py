@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import re
 import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, cast
 
@@ -53,6 +55,27 @@ def _upload(local: Path, remote: str) -> str:
     _run([CLI, "fs", "mkdir", f"dbfs:{parent}", "--profile", PROFILE])
     _run([CLI, "fs", "cp", str(local), f"dbfs:{remote}", "--overwrite", "--profile", PROFILE])
     return remote
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def ensure_new_experiment(experiment_id: str) -> None:
+    """Refuses to mix a new run with artifacts already stored under this identity."""
+    completed = subprocess.run(
+        [CLI, "fs", "ls", f"dbfs:{VOLUME_ROOT}/runs/{experiment_id}", "--profile", PROFILE],
+        env=_environment(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode == 0:
+        raise FileExistsError(f"experiment already exists: {experiment_id}")
 
 
 def deploy(bundle_root: Path, variables: dict[str, str]) -> None:
@@ -116,7 +139,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("job", choices=("benchmark", "tests"))
     parser.add_argument("--baseline-worktree", type=Path, default=Path.cwd())
     parser.add_argument("--candidate-worktree", type=Path, default=Path.cwd())
-    parser.add_argument("--experiment-id", default="smoke")
+    parser.add_argument("--experiment-id", default=None)
     parser.add_argument("--proposal-type", default="accuracy")
     parser.add_argument("--datasets", default="")
     parser.add_argument("--suite", choices=("synthetic", "real", "all"), default="synthetic")
@@ -129,6 +152,9 @@ def _arguments() -> argparse.Namespace:
 
 def main() -> int:
     args = _arguments()
+    args.experiment_id = args.experiment_id or f"smoke-{time.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+    if args.job == "benchmark":
+        ensure_new_experiment(args.experiment_id)
     bundle_root = Path(__file__).resolve().parents[3]
     with tempfile.TemporaryDirectory(prefix="profiler-bench-wheels-") as temporary:
         temporary_path = Path(temporary)
@@ -138,22 +164,36 @@ def main() -> int:
         baseline_profiler = _upload(baseline["profiler"], f"{remote_root}/baseline/{baseline['profiler'].name}")
         candidate_profiler = _upload(candidate["profiler"], f"{remote_root}/candidate/{candidate['profiler'].name}")
         harness = _upload(baseline["harness"], f"{remote_root}/harness/{baseline['harness'].name}")
+        baseline_sha = _sha256(baseline["profiler"])
+        candidate_sha = _sha256(candidate["profiler"])
+        harness_sha = _sha256(baseline["harness"])
         deploy(
             bundle_root,
             {
                 "baseline_profiler_wheel": baseline_profiler,
                 "candidate_profiler_wheel": candidate_profiler,
                 "harness_wheel": harness,
+                "baseline_profiler_wheel_sha256": baseline_sha,
+                "candidate_profiler_wheel_sha256": candidate_sha,
+                "harness_wheel_sha256": harness_sha,
             },
         )
         parameters = (
-            {"profiler_wheel": candidate_profiler, "harness_wheel": harness}
+            {
+                "profiler_wheel": candidate_profiler,
+                "profiler_wheel_sha256": candidate_sha,
+                "harness_wheel": harness,
+                "harness_wheel_sha256": harness_sha,
+            }
             if args.job == "tests"
             else {
                 "experiment_id": args.experiment_id,
                 "baseline_profiler_wheel": baseline_profiler,
                 "candidate_profiler_wheel": candidate_profiler,
                 "harness_wheel": harness,
+                "baseline_profiler_wheel_sha256": baseline_sha,
+                "candidate_profiler_wheel_sha256": candidate_sha,
+                "harness_wheel_sha256": harness_sha,
                 "proposal_type": args.proposal_type,
                 "datasets": args.datasets,
                 "suite": args.suite,

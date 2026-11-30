@@ -27,6 +27,15 @@ variables:
   harness_wheel:
     description: Immutable benchmark harness wheel installed on both clusters.
     default: /Volumes/gh_workspace_001/profiler_bench/wheels/unset/harness.whl
+  baseline_profiler_wheel_sha256:
+    description: Submitted SHA-256 identity of the baseline profiler wheel.
+    default: unset
+  candidate_profiler_wheel_sha256:
+    description: Submitted SHA-256 identity of the candidate profiler wheel.
+    default: unset
+  harness_wheel_sha256:
+    description: Submitted SHA-256 identity of the immutable benchmark harness wheel.
+    default: unset
 
 targets:
   gh-workspace-001:

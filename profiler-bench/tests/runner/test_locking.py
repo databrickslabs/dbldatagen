@@ -8,6 +8,9 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
+from profiler_bench.runner import locking
 from profiler_bench.runner.locking import directory_lock
 
 
@@ -61,3 +64,21 @@ def test_directory_lock_heartbeats_owner(tmp_path: Path) -> None:
         second = json.loads((lock / "owner.json").read_text())
         assert second["id"] == first["id"]
         assert second["heartbeat_epoch_s"] > first["heartbeat_epoch_s"]
+
+
+def test_directory_lock_propagates_heartbeat_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    original = locking._heartbeat
+    calls = 0
+
+    def fail_after_acquire(path: Path, owner: dict[str, object]) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise OSError("volume unavailable")
+        original(path, owner)
+
+    monkeypatch.setattr(locking, "_heartbeat", fail_after_acquire)
+    with pytest.raises(RuntimeError, match="lease heartbeat failed"), directory_lock(
+        tmp_path / "failed.lock", heartbeat_s=0.01
+    ):
+        time.sleep(0.04)

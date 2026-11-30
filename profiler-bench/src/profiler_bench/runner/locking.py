@@ -1,5 +1,8 @@
 """Filesystem locks that also work across processes on Unity Catalog Volumes."""
 
+# The lock lifecycle is intentionally kept in one context manager.
+# ruff: noqa: PLR0915
+
 from __future__ import annotations
 
 import json
@@ -83,20 +86,29 @@ def directory_lock(
     }
     _heartbeat(path, owner)
     stopped = threading.Event()
+    heartbeat_errors: list[OSError] = []
 
     def renew() -> None:
         while not stopped.wait(heartbeat_s):
             try:
                 _heartbeat(path, owner)
-            except OSError:
+            except OSError as error:
+                heartbeat_errors.append(error)
+                stopped.set()
                 return
 
     heartbeat_thread = threading.Thread(target=renew, name=f"lease-{path.name}", daemon=True)
     heartbeat_thread.start()
+    body_error = False
     try:
         yield
+    except BaseException:
+        body_error = True
+        raise
     finally:
         stopped.set()
         heartbeat_thread.join(timeout=max(heartbeat_s, 1.0) + 1.0)
         if _read_owner(path).get("id") == owner["id"]:
             shutil.rmtree(path, ignore_errors=True)
+        if heartbeat_errors and not body_error:
+            raise RuntimeError(f"lease heartbeat failed for {path}") from heartbeat_errors[0]

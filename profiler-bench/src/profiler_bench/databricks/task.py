@@ -86,6 +86,48 @@ def _verify_task_wheels(profiler_wheel: str, harness_wheel: str) -> None:
         )
 
 
+def _verify_wheel_hashes(
+    profiler_wheel: str, profiler_wheel_sha256: str, harness_wheel: str, harness_wheel_sha256: str
+) -> None:
+    actual = {profiler_wheel: _sha256(profiler_wheel), harness_wheel: _sha256(harness_wheel)}
+    expected = {profiler_wheel: profiler_wheel_sha256, harness_wheel: harness_wheel_sha256}
+    mismatches = {path: (expected[path], digest) for path, digest in actual.items() if digest != expected[path]}
+    if mismatches:
+        raise RuntimeError(f"wheel SHA-256 mismatch: {mismatches}")
+
+
+def speed_order(experiment_id: str) -> list[str]:
+    """Returns a stable, balanced A/B order for one experiment."""
+    return (
+        ["baseline", "candidate"]
+        if int(hashlib.sha256(experiment_id.encode()).hexdigest(), 16) % 2 == 0
+        else ["candidate", "baseline"]
+    )
+
+
+def _assert_speed_isolated(spark: Any) -> None:
+    """Refuses a timing sample while another job run uses this cluster."""
+    from databricks.sdk import WorkspaceClient
+
+    cluster_id = str(spark.conf.get("spark.databricks.clusterUsageTags.clusterId"))
+    current_run_id = int(spark.conf.get("spark.databricks.job.runId"))
+    conflicts: list[int] = []
+    for run in WorkspaceClient().jobs.list_runs(active_only=True, expand_tasks=True):
+        tasks = run.tasks or []
+        task_run_ids = {int(task.run_id) for task in tasks if task.run_id is not None}
+        if run.run_id == current_run_id or current_run_id in task_run_ids:
+            continue
+        task_clusters = {
+            task.cluster_instance.cluster_id
+            for task in tasks
+            if task.cluster_instance is not None and task.cluster_instance.cluster_id is not None
+        }
+        if cluster_id in task_clusters:
+            conflicts.append(int(run.run_id or 0))
+    if conflicts:
+        raise RuntimeError(f"speed timing requires exclusive cluster use; active conflicting runs={sorted(conflicts)}")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -93,7 +135,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--role", choices=("baseline", "candidate"), required=True)
     run.add_argument("--experiment-id", required=True)
     run.add_argument("--profiler-wheel", required=True)
+    run.add_argument("--profiler-wheel-sha256", required=True)
     run.add_argument("--harness-wheel", required=True)
+    run.add_argument("--harness-wheel-sha256", required=True)
     run.add_argument("--proposal-type", required=True)
     run.add_argument("--datasets", default="")
     run.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
@@ -103,8 +147,11 @@ def _parser() -> argparse.ArgumentParser:
     fidelity.add_argument("--cell", required=True)
     fidelity.add_argument("--experiment-id", required=True)
     fidelity.add_argument("--baseline-profiler-wheel", required=True)
+    fidelity.add_argument("--baseline-profiler-wheel-sha256", required=True)
     fidelity.add_argument("--candidate-profiler-wheel", required=True)
+    fidelity.add_argument("--candidate-profiler-wheel-sha256", required=True)
     fidelity.add_argument("--harness-wheel", required=True)
+    fidelity.add_argument("--harness-wheel-sha256", required=True)
     fidelity.add_argument("--selected-datasets", default="")
     fidelity.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
     fidelity.add_argument("--tier", required=True)
@@ -112,7 +159,23 @@ def _parser() -> argparse.ArgumentParser:
     evaluate = sub.add_parser("evaluate")
     evaluate.add_argument("--experiment-id", required=True)
     evaluate.add_argument("--profiler-wheel", required=True)
+    evaluate.add_argument("--profiler-wheel-sha256", required=True)
     evaluate.add_argument("--harness-wheel", required=True)
+    evaluate.add_argument("--harness-wheel-sha256", required=True)
+    speed = sub.add_parser("run-speed-position")
+    speed.add_argument("--position", choices=("0", "1"), required=True)
+    speed.add_argument("--experiment-id", required=True)
+    speed.add_argument("--baseline-profiler-wheel", required=True)
+    speed.add_argument("--baseline-profiler-wheel-sha256", required=True)
+    speed.add_argument("--candidate-profiler-wheel", required=True)
+    speed.add_argument("--candidate-profiler-wheel-sha256", required=True)
+    speed.add_argument("--harness-wheel", required=True)
+    speed.add_argument("--harness-wheel-sha256", required=True)
+    speed.add_argument("--proposal-type", required=True)
+    speed.add_argument("--datasets", default="")
+    speed.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
+    speed.add_argument("--tier", required=True)
+    speed.add_argument("--seeds", required=True)
     return parser
 
 
@@ -249,7 +312,7 @@ def _stage_real(dataset: str, tier: str, spark: Any, cache: Path) -> None:
         materialize_part(spec, tier, part, cache)
 
 
-def _real_cache_path(dataset: str, tier: str) -> Path:
+def _real_cache_path(dataset: str, tier: str, harness_hash: str) -> Path:
     """Returns a cross-run cache keyed by the frozen source and split policy."""
     from profiler_bench.catalog import REAL_DATASETS
     from profiler_bench.catalog.real import REAL_SUBSET_CAP, REAL_SUBSET_METHOD, SPLIT
@@ -259,6 +322,7 @@ def _real_cache_path(dataset: str, tier: str) -> Path:
     identity = {
         "dataset": dataset,
         "hashes": dict(sorted(spec.hashes.items())),
+        "harness_hash": harness_hash,
         "split": SPLIT,
         "tier": tier,
         "subset_cap": REAL_SUBSET_CAP if tier == "s" else None,
@@ -266,6 +330,11 @@ def _real_cache_path(dataset: str, tier: str) -> Path:
     }
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return REAL_CACHE_ROOT / dataset / f"{tier}-{digest}"
+
+
+def _shared_profile_root(root: Path, role: str, dataset: str, profiler_wheel_sha256: str) -> Path:
+    """Separates reusable profiles by the exact build that produced them."""
+    return root / "shared" / role / profiler_wheel_sha256 / dataset
 
 
 def _run_build(args: argparse.Namespace) -> int:
@@ -307,7 +376,8 @@ def _run_build(args: argparse.Namespace) -> int:
     speed_n = int(effective_speed_samples(policy, args.proposal_type).get(args.tier, 0))
     records: list[dict[str, Any]] = []
     started = time.time()
-    for case_index, dataset in enumerate(datasets):
+    _assert_speed_isolated(spark)
+    for dataset in datasets:
         print(f"phase=dataset-start role={args.role} dataset={dataset}", flush=True)
         if dataset in REAL_DATASETS:
             _stage_real(dataset, args.tier, spark, cache)
@@ -315,7 +385,7 @@ def _run_build(args: argparse.Namespace) -> int:
         for sample_index in range(speed_n):
             measured = _profile(dataset, args.tier, int(policy.get("dataset_seed", 0)), spark, cache)
             representative = measured["profile"]
-            order = ["baseline", "candidate"] if (sample_index + case_index) % 2 == 0 else ["candidate", "baseline"]
+            order = speed_order(args.experiment_id)
             record = {
                 "kind": "speed",
                 "role": args.role,
@@ -392,10 +462,16 @@ def _run_build(args: argparse.Namespace) -> int:
             },
         )
     else:
+        atomic_json(root / "candidate.json", role_meta)
+    baseline_path = root / "baseline.json"
+    candidate_path = root / "candidate.json"
+    if baseline_path.is_file() and candidate_path.is_file():
         run_path = root / "run.json"
         run = json.loads(run_path.read_text())
-        run["candidate"] = role_meta["profiler"]
-        run["control"] = run["baseline"]["wheel_sha256"] == role_meta["profiler"]["wheel_sha256"]
+        candidate_meta = json.loads(candidate_path.read_text())
+        run["candidate"] = candidate_meta["profiler"]
+        run["control"] = run["baseline"]["wheel_sha256"] == candidate_meta["profiler"]["wheel_sha256"]
+        run["speed_order"] = speed_order(args.experiment_id)
         atomic_json(run_path, run)
     return 0
 
@@ -432,11 +508,15 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
         return 0
     root = experiment_root(args.experiment_id)
     cache = root / "cache" / args.role
-    real_cache = _real_cache_path(dataset, args.tier) if dataset in REAL_DATASETS else root / "cache" / "real"
+    harness = identify_harness(policy=policy)
+    real_cache = (
+        _real_cache_path(dataset, args.tier, harness.harness_hash)
+        if dataset in REAL_DATASETS
+        else root / "cache" / "real"
+    )
     cache.mkdir(parents=True, exist_ok=True)
     real_cache.mkdir(parents=True, exist_ok=True)
     os.environ["PROFILER_BENCH_CACHE"] = str(cache)
-    harness = identify_harness(policy=policy)
     scorer = try_real_scorer(
         cache_dir=root / "cache",
         harness_hash=harness.harness_hash,
@@ -456,7 +536,8 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
                     staged_path,
                     {"dataset": dataset, "tier": args.tier, "source": "active_spark", "cache": str(real_cache)},
                 )
-    shared = root / "shared" / args.role / dataset
+    profiler_wheel = args.baseline_profiler_wheel if args.role == "baseline" else args.candidate_profiler_wheel
+    shared = _shared_profile_root(root, args.role, dataset, _sha256(profiler_wheel))
     profile_path = shared / "profile.json"
     lock_path = shared / "profile.lock"
     shared.mkdir(parents=True, exist_ok=True)
@@ -552,24 +633,43 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(effective_argv)
     if args.command == "run-fidelity-cell":
         args.role, _, _ = args.cell.split("|", 2)
+    elif args.command == "run-speed-position":
+        args.role = speed_order(args.experiment_id)[int(args.position)]
     profiler_wheel = (
         args.profiler_wheel
-        if args.command != "run-fidelity-cell"
+        if args.command not in {"run-fidelity-cell", "run-speed-position"}
         else (args.baseline_profiler_wheel if args.role == "baseline" else args.candidate_profiler_wheel)
     )
-    task_environment = _activate_task_environment(profiler_wheel, args.harness_wheel)
+    profiler_wheel_sha256 = (
+        args.profiler_wheel_sha256
+        if args.command not in {"run-fidelity-cell", "run-speed-position"}
+        else (
+            args.baseline_profiler_wheel_sha256
+            if args.role == "baseline"
+            else args.candidate_profiler_wheel_sha256
+        )
+    )
+    args.profiler_wheel = profiler_wheel
+    task_environment = None
+    if not os.environ.get(TASK_SITE_ENV):
+        task_environment = _activate_task_environment(profiler_wheel, args.harness_wheel)
+    _verify_wheel_hashes(profiler_wheel, profiler_wheel_sha256, args.harness_wheel, args.harness_wheel_sha256)
     _verify_task_wheels(profiler_wheel, args.harness_wheel)
     spark = _spark()
+    from profiler_bench.databricks.environment import configure_session
+
+    configure_session(spark)
     _clear_session(spark)
     try:
-        if args.command == "run-build":
+        if args.command in {"run-build", "run-speed-position"}:
             return _run_build(args)
         if args.command == "run-fidelity-cell":
             return _run_fidelity_cell(args)
         return _evaluate(args)
     finally:
         _clear_session(spark)
-        shutil.rmtree(task_environment, ignore_errors=True)
+        if task_environment is not None:
+            shutil.rmtree(task_environment, ignore_errors=True)
 
 
 if __name__ == "__main__":

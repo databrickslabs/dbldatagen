@@ -25,8 +25,11 @@ resources:
       parameters:
         - {name: experiment_id, default: smoke}
         - {name: baseline_profiler_wheel, default: ""}
+        - {name: baseline_profiler_wheel_sha256, default: ""}
         - {name: candidate_profiler_wheel, default: ""}
+        - {name: candidate_profiler_wheel_sha256, default: ""}
         - {name: harness_wheel, default: ""}
+        - {name: harness_wheel_sha256, default: ""}
         - {name: proposal_type, default: accuracy}
         - {name: datasets, default: ""}
         - {name: suite, default: synthetic}
@@ -52,70 +55,86 @@ resources:
               existing_cluster_id: ${resources.clusters.profiler_cluster.id}
               timeout_seconds: 3600
               spark_python_task:
-                python_file: ../src/profiler_bench/databricks/task.py
+                python_file: ../src/profiler_bench/databricks/bundle_entry.py
                 parameters:
                   - run-fidelity-cell
                   - --cell={{input}}
                   - --experiment-id={{job.parameters.experiment_id}}
                   - --baseline-profiler-wheel={{job.parameters.baseline_profiler_wheel}}
+                  - --baseline-profiler-wheel-sha256={{job.parameters.baseline_profiler_wheel_sha256}}
                   - --candidate-profiler-wheel={{job.parameters.candidate_profiler_wheel}}
+                  - --candidate-profiler-wheel-sha256={{job.parameters.candidate_profiler_wheel_sha256}}
                   - --harness-wheel={{job.parameters.harness_wheel}}
+                  - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
                   - --selected-datasets={{job.parameters.datasets}}
                   - --suite={{job.parameters.suite}}
                   - --tier={{job.parameters.tier}}
                   - --selected-seeds={{job.parameters.seeds}}
-        - task_key: baseline_speed
+        - task_key: speed_first
           depends_on: [{task_key: fidelity}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 7200
           spark_python_task:
-            python_file: ../src/profiler_bench/databricks/task.py
+            python_file: ../src/profiler_bench/databricks/bundle_entry.py
             parameters:
-              - run-build
-              - --role=baseline
+              - run-speed-position
+              - --position=0
               - --experiment-id={{job.parameters.experiment_id}}
-              - --profiler-wheel={{job.parameters.baseline_profiler_wheel}}
+              - --baseline-profiler-wheel={{job.parameters.baseline_profiler_wheel}}
+              - --baseline-profiler-wheel-sha256={{job.parameters.baseline_profiler_wheel_sha256}}
+              - --candidate-profiler-wheel={{job.parameters.candidate_profiler_wheel}}
+              - --candidate-profiler-wheel-sha256={{job.parameters.candidate_profiler_wheel_sha256}}
               - --harness-wheel={{job.parameters.harness_wheel}}
+              - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
               - --proposal-type={{job.parameters.proposal_type}}
               - --datasets={{job.parameters.datasets}}
               - --suite={{job.parameters.suite}}
               - --tier={{job.parameters.tier}}
               - --seeds=
-        - task_key: candidate_speed
-          depends_on: [{task_key: baseline_speed}]
+        - task_key: speed_second
+          depends_on: [{task_key: speed_first}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 7200
           spark_python_task:
-            python_file: ../src/profiler_bench/databricks/task.py
+            python_file: ../src/profiler_bench/databricks/bundle_entry.py
             parameters:
-              - run-build
-              - --role=candidate
+              - run-speed-position
+              - --position=1
               - --experiment-id={{job.parameters.experiment_id}}
-              - --profiler-wheel={{job.parameters.candidate_profiler_wheel}}
+              - --baseline-profiler-wheel={{job.parameters.baseline_profiler_wheel}}
+              - --baseline-profiler-wheel-sha256={{job.parameters.baseline_profiler_wheel_sha256}}
+              - --candidate-profiler-wheel={{job.parameters.candidate_profiler_wheel}}
+              - --candidate-profiler-wheel-sha256={{job.parameters.candidate_profiler_wheel_sha256}}
               - --harness-wheel={{job.parameters.harness_wheel}}
+              - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
               - --proposal-type={{job.parameters.proposal_type}}
               - --datasets={{job.parameters.datasets}}
               - --suite={{job.parameters.suite}}
               - --tier={{job.parameters.tier}}
               - --seeds=
         - task_key: evaluate
-          depends_on: [{task_key: candidate_speed}]
+          depends_on: [{task_key: speed_second}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
           spark_python_task:
-            python_file: ../src/profiler_bench/databricks/task.py
+            python_file: ../src/profiler_bench/databricks/bundle_entry.py
             parameters:
               - evaluate
               - --experiment-id={{job.parameters.experiment_id}}
               - --profiler-wheel={{job.parameters.candidate_profiler_wheel}}
+              - --profiler-wheel-sha256={{job.parameters.candidate_profiler_wheel_sha256}}
               - --harness-wheel={{job.parameters.harness_wheel}}
+              - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
 
     tests:
       name: dbldatagen-profiler-tests-${bundle.target}
       timeout_seconds: 7200
+      max_concurrent_runs: 1
       parameters:
         - {name: profiler_wheel, default: ""}
+        - {name: profiler_wheel_sha256, default: ""}
         - {name: harness_wheel, default: ""}
+        - {name: harness_wheel_sha256, default: ""}
         - {name: profiler_repo_root, default: "${workspace.file_path}"}
         - {name: profiler_pytest_targets, default: tests}
         - {name: bench_runner_targets, default: tests/runner}
@@ -128,7 +147,9 @@ resources:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
               - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --profiler-wheel-sha256={{job.parameters.profiler_wheel_sha256}}
               - --harness-wheel={{job.parameters.harness_wheel}}
+              - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
               - --repo-root={{job.parameters.profiler_repo_root}}
               - --package=profiler
               - --pytest-targets={{job.parameters.profiler_pytest_targets}}
@@ -139,7 +160,9 @@ resources:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
               - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --profiler-wheel-sha256={{job.parameters.profiler_wheel_sha256}}
               - --harness-wheel={{job.parameters.harness_wheel}}
+              - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
               - --repo-root=${workspace.file_path}
               - --package=profiler-bench
               - --pytest-targets=tests/evaluate|tests/fidelity
@@ -151,7 +174,9 @@ resources:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
               - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --profiler-wheel-sha256={{job.parameters.profiler_wheel_sha256}}
               - --harness-wheel={{job.parameters.harness_wheel}}
+              - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
               - --repo-root=${workspace.file_path}
               - --package=profiler-bench
               - --pytest-targets=tests/runner/test_fast_bench.py
@@ -164,7 +189,9 @@ resources:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
               - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --profiler-wheel-sha256={{job.parameters.profiler_wheel_sha256}}
               - --harness-wheel={{job.parameters.harness_wheel}}
+              - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
               - --repo-root=${workspace.file_path}
               - --package=profiler-bench
               - --pytest-targets=tests/runner/test_fast_bench.py
@@ -177,7 +204,9 @@ resources:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
               - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --profiler-wheel-sha256={{job.parameters.profiler_wheel_sha256}}
               - --harness-wheel={{job.parameters.harness_wheel}}
+              - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
               - --repo-root=${workspace.file_path}
               - --package=profiler-bench
               - --pytest-targets=tests/runner/test_fast_bench.py
@@ -190,7 +219,9 @@ resources:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
               - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --profiler-wheel-sha256={{job.parameters.profiler_wheel_sha256}}
               - --harness-wheel={{job.parameters.harness_wheel}}
+              - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
               - --repo-root=${workspace.file_path}
               - --package=profiler-bench
               - --pytest-targets={{job.parameters.bench_runner_targets}}
@@ -203,7 +234,9 @@ resources:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
               - --profiler-wheel={{job.parameters.profiler_wheel}}
+              - --profiler-wheel-sha256={{job.parameters.profiler_wheel_sha256}}
               - --harness-wheel={{job.parameters.harness_wheel}}
+              - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
               - --repo-root=${workspace.file_path}
               - --package=profiler-bench
               - --pytest-targets={{job.parameters.bench_sampler_targets}}

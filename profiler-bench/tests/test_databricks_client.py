@@ -20,3 +20,24 @@ def test_start_quotes_comma_separated_parameter(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr(client.subprocess, "run", run)
     assert client.start(tmp_path, "benchmark", {"tier": "s", "seeds": "0,1,2,3,4"}) == 42
     assert captured[captured.index("--params") + 1] == 'tier=s,"seeds=0,1,2,3,4"'
+
+
+def test_existing_experiment_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        client.subprocess,
+        "run",
+        lambda *_args, **_kwargs: CompletedProcess([], 0, stdout="run.json\n", stderr=""),
+    )
+
+    with pytest.raises(FileExistsError, match="already exists"):
+        client.ensure_new_experiment("smoke")
+
+
+def test_missing_experiment_is_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        client.subprocess,
+        "run",
+        lambda *_args, **_kwargs: CompletedProcess([], 1, stdout="", stderr="not found"),
+    )
+
+    client.ensure_new_experiment("new-run")
