@@ -36,26 +36,16 @@ resources:
         - task_key: fidelity
           for_each_task:
             inputs: >-
-              [{"role":"baseline","dataset":"edge","seed":0},{"role":"baseline","dataset":"edge","seed":1},{"role":"baseline","dataset":"edge","seed":2},{"role":"baseline","dataset":"edge","seed":3},{"role":"baseline","dataset":"edge","seed":4},
-              {"role":"candidate","dataset":"edge","seed":0},{"role":"candidate","dataset":"edge","seed":1},{"role":"candidate","dataset":"edge","seed":2},{"role":"candidate","dataset":"edge","seed":3},{"role":"candidate","dataset":"edge","seed":4},
-              {"role":"baseline","dataset":"nested","seed":0},{"role":"baseline","dataset":"nested","seed":1},{"role":"baseline","dataset":"nested","seed":2},{"role":"baseline","dataset":"nested","seed":3},{"role":"baseline","dataset":"nested","seed":4},
-              {"role":"candidate","dataset":"nested","seed":0},{"role":"candidate","dataset":"nested","seed":1},{"role":"candidate","dataset":"nested","seed":2},{"role":"candidate","dataset":"nested","seed":3},{"role":"candidate","dataset":"nested","seed":4},
-              {"role":"baseline","dataset":"numeric","seed":0},{"role":"baseline","dataset":"numeric","seed":1},{"role":"baseline","dataset":"numeric","seed":2},{"role":"baseline","dataset":"numeric","seed":3},{"role":"baseline","dataset":"numeric","seed":4},
-              {"role":"candidate","dataset":"numeric","seed":0},{"role":"candidate","dataset":"numeric","seed":1},{"role":"candidate","dataset":"numeric","seed":2},{"role":"candidate","dataset":"numeric","seed":3},{"role":"candidate","dataset":"numeric","seed":4},
-              {"role":"baseline","dataset":"retail","seed":0},{"role":"baseline","dataset":"retail","seed":1},{"role":"baseline","dataset":"retail","seed":2},{"role":"baseline","dataset":"retail","seed":3},{"role":"baseline","dataset":"retail","seed":4},
-              {"role":"candidate","dataset":"retail","seed":0},{"role":"candidate","dataset":"retail","seed":1},{"role":"candidate","dataset":"retail","seed":2},{"role":"candidate","dataset":"retail","seed":3},{"role":"candidate","dataset":"retail","seed":4},
-              {"role":"baseline","dataset":"strings","seed":0},{"role":"baseline","dataset":"strings","seed":1},{"role":"baseline","dataset":"strings","seed":2},{"role":"baseline","dataset":"strings","seed":3},{"role":"baseline","dataset":"strings","seed":4},
-              {"role":"candidate","dataset":"strings","seed":0},{"role":"candidate","dataset":"strings","seed":1},{"role":"candidate","dataset":"strings","seed":2},{"role":"candidate","dataset":"strings","seed":3},{"role":"candidate","dataset":"strings","seed":4},
-              {"role":"baseline","dataset":"temporal","seed":0},{"role":"baseline","dataset":"temporal","seed":1},{"role":"baseline","dataset":"temporal","seed":2},{"role":"baseline","dataset":"temporal","seed":3},{"role":"baseline","dataset":"temporal","seed":4},
-              {"role":"candidate","dataset":"temporal","seed":0},{"role":"candidate","dataset":"temporal","seed":1},{"role":"candidate","dataset":"temporal","seed":2},{"role":"candidate","dataset":"temporal","seed":3},{"role":"candidate","dataset":"temporal","seed":4},
-              {"role":"baseline","dataset":"nyctaxi_trips","seed":0},{"role":"baseline","dataset":"nyctaxi_trips","seed":1},{"role":"baseline","dataset":"nyctaxi_trips","seed":2},{"role":"baseline","dataset":"nyctaxi_trips","seed":3},{"role":"baseline","dataset":"nyctaxi_trips","seed":4},
-              {"role":"candidate","dataset":"nyctaxi_trips","seed":0},{"role":"candidate","dataset":"nyctaxi_trips","seed":1},{"role":"candidate","dataset":"nyctaxi_trips","seed":2},{"role":"candidate","dataset":"nyctaxi_trips","seed":3},{"role":"candidate","dataset":"nyctaxi_trips","seed":4},
-              {"role":"baseline","dataset":"simulated_retail","seed":0},{"role":"baseline","dataset":"simulated_retail","seed":1},{"role":"baseline","dataset":"simulated_retail","seed":2},{"role":"baseline","dataset":"simulated_retail","seed":3},{"role":"baseline","dataset":"simulated_retail","seed":4},
-              {"role":"candidate","dataset":"simulated_retail","seed":0},{"role":"candidate","dataset":"simulated_retail","seed":1},{"role":"candidate","dataset":"simulated_retail","seed":2},{"role":"candidate","dataset":"simulated_retail","seed":3},{"role":"candidate","dataset":"simulated_retail","seed":4},
-              {"role":"baseline","dataset":"tpcds_sf1","seed":0},{"role":"baseline","dataset":"tpcds_sf1","seed":1},{"role":"baseline","dataset":"tpcds_sf1","seed":2},{"role":"baseline","dataset":"tpcds_sf1","seed":3},{"role":"baseline","dataset":"tpcds_sf1","seed":4},
-              {"role":"candidate","dataset":"tpcds_sf1","seed":0},{"role":"candidate","dataset":"tpcds_sf1","seed":1},{"role":"candidate","dataset":"tpcds_sf1","seed":2},{"role":"candidate","dataset":"tpcds_sf1","seed":3},{"role":"candidate","dataset":"tpcds_sf1","seed":4},
-              {"role":"baseline","dataset":"wanderbricks","seed":0},{"role":"baseline","dataset":"wanderbricks","seed":1},{"role":"baseline","dataset":"wanderbricks","seed":2},{"role":"baseline","dataset":"wanderbricks","seed":3},{"role":"baseline","dataset":"wanderbricks","seed":4},
-              {"role":"candidate","dataset":"wanderbricks","seed":0},{"role":"candidate","dataset":"wanderbricks","seed":1},{"role":"candidate","dataset":"wanderbricks","seed":2},{"role":"candidate","dataset":"wanderbricks","seed":3},{"role":"candidate","dataset":"wanderbricks","seed":4}]
+              ["baseline|edge|0","baseline|edge|1","baseline|edge|2","baseline|edge|3","baseline|edge|4","candidate|edge|0","candidate|edge|1","candidate|edge|2","candidate|edge|3","candidate|edge|4",
+              "baseline|nested|0","baseline|nested|1","baseline|nested|2","baseline|nested|3","baseline|nested|4","candidate|nested|0","candidate|nested|1","candidate|nested|2","candidate|nested|3","candidate|nested|4",
+              "baseline|numeric|0","baseline|numeric|1","baseline|numeric|2","baseline|numeric|3","baseline|numeric|4","candidate|numeric|0","candidate|numeric|1","candidate|numeric|2","candidate|numeric|3","candidate|numeric|4",
+              "baseline|retail|0","baseline|retail|1","baseline|retail|2","baseline|retail|3","baseline|retail|4","candidate|retail|0","candidate|retail|1","candidate|retail|2","candidate|retail|3","candidate|retail|4",
+              "baseline|strings|0","baseline|strings|1","baseline|strings|2","baseline|strings|3","baseline|strings|4","candidate|strings|0","candidate|strings|1","candidate|strings|2","candidate|strings|3","candidate|strings|4",
+              "baseline|temporal|0","baseline|temporal|1","baseline|temporal|2","baseline|temporal|3","baseline|temporal|4","candidate|temporal|0","candidate|temporal|1","candidate|temporal|2","candidate|temporal|3","candidate|temporal|4",
+              "baseline|nyctaxi_trips|0","baseline|nyctaxi_trips|1","baseline|nyctaxi_trips|2","baseline|nyctaxi_trips|3","baseline|nyctaxi_trips|4","candidate|nyctaxi_trips|0","candidate|nyctaxi_trips|1","candidate|nyctaxi_trips|2","candidate|nyctaxi_trips|3","candidate|nyctaxi_trips|4",
+              "baseline|simulated_retail|0","baseline|simulated_retail|1","baseline|simulated_retail|2","baseline|simulated_retail|3","baseline|simulated_retail|4","candidate|simulated_retail|0","candidate|simulated_retail|1","candidate|simulated_retail|2","candidate|simulated_retail|3","candidate|simulated_retail|4",
+              "baseline|tpcds_sf1|0","baseline|tpcds_sf1|1","baseline|tpcds_sf1|2","baseline|tpcds_sf1|3","baseline|tpcds_sf1|4","candidate|tpcds_sf1|0","candidate|tpcds_sf1|1","candidate|tpcds_sf1|2","candidate|tpcds_sf1|3","candidate|tpcds_sf1|4",
+              "baseline|wanderbricks|0","baseline|wanderbricks|1","baseline|wanderbricks|2","baseline|wanderbricks|3","baseline|wanderbricks|4","candidate|wanderbricks|0","candidate|wanderbricks|1","candidate|wanderbricks|2","candidate|wanderbricks|3","candidate|wanderbricks|4"]
             concurrency: 32
             task:
               task_key: fidelity_cell
@@ -67,16 +57,14 @@ resources:
                 python_file: ../src/profiler_bench/databricks/task.py
                 parameters:
                   - run-fidelity-cell
-                  - --role={{input.role}}
+                  - --cell={{input}}
                   - --experiment-id={{job.parameters.experiment_id}}
                   - --baseline-profiler-wheel={{job.parameters.baseline_profiler_wheel}}
                   - --candidate-profiler-wheel={{job.parameters.candidate_profiler_wheel}}
                   - --harness-wheel={{job.parameters.harness_wheel}}
-                  - --dataset={{input.dataset}}
                   - --selected-datasets={{job.parameters.datasets}}
                   - --suite={{job.parameters.suite}}
                   - --tier={{job.parameters.tier}}
-                  - --seed={{input.seed}}
                   - --selected-seeds={{job.parameters.seeds}}
         - task_key: baseline_speed
           depends_on: [{task_key: fidelity}]

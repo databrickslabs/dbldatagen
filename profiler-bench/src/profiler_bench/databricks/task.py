@@ -53,16 +53,14 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--tier", required=True)
     run.add_argument("--seeds", required=True)
     fidelity = sub.add_parser("run-fidelity-cell")
-    fidelity.add_argument("--role", choices=("baseline", "candidate"), required=True)
+    fidelity.add_argument("--cell", required=True)
     fidelity.add_argument("--experiment-id", required=True)
     fidelity.add_argument("--baseline-profiler-wheel", required=True)
     fidelity.add_argument("--candidate-profiler-wheel", required=True)
     fidelity.add_argument("--harness-wheel", required=True)
-    fidelity.add_argument("--dataset", required=True)
     fidelity.add_argument("--selected-datasets", default="")
     fidelity.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
     fidelity.add_argument("--tier", required=True)
-    fidelity.add_argument("--seed", type=int, required=True)
     fidelity.add_argument("--selected-seeds", required=True)
     evaluate = sub.add_parser("evaluate")
     evaluate.add_argument("--experiment-id", required=True)
@@ -320,6 +318,10 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
     from profiler_bench.runner.policy import DEFAULT_POLICY, load_policy
     from profiler_bench.runner.scorer import try_real_scorer
 
+    args.role, args.dataset, seed_text = args.cell.split("|", 2)
+    args.seed = int(seed_text)
+    if args.role not in {"baseline", "candidate"}:
+        raise ValueError(f"unknown fidelity role: {args.role}")
     spark = _spark()
     policy = load_policy(DEFAULT_POLICY)
     policy.pop("spark", None)
@@ -427,6 +429,8 @@ def _evaluate(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "run-fidelity-cell":
+        args.role, _, _ = args.cell.split("|", 2)
     profiler_wheel = (
         args.profiler_wheel
         if args.command != "run-fidelity-cell"
