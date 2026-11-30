@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import os
 import re
@@ -60,7 +62,9 @@ def deploy(bundle_root: Path, variables: dict[str, str]) -> None:
 
 
 def start(bundle_root: Path, job: str, parameters: dict[str, str]) -> int:
-    pairs = ",".join(f"{name}={value}" for name, value in parameters.items())
+    stream = io.StringIO()
+    csv.writer(stream, lineterminator="").writerow(f"{name}={value}" for name, value in parameters.items())
+    pairs = stream.getvalue()
     completed = subprocess.run(
         [CLI, "bundle", "run", "-t", TARGET, "--profile", PROFILE, job, "--no-wait", "--params", pairs],
         cwd=bundle_root, env=_environment(), check=True, capture_output=True, text=True,
