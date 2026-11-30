@@ -409,7 +409,7 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
     os.environ["PROFILER_BENCH_CACHE"] = str(cache)
     harness = identify_harness(policy=policy)
     scorer = try_real_scorer(
-        cache_dir=cache,
+        cache_dir=root / "cache",
         harness_hash=harness.harness_hash,
         metrics_config_hash=harness.metrics_config_hash,
         real_root=real_cache,
