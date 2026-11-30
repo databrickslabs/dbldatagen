@@ -66,6 +66,7 @@ T = TypeVar("T")
 
 
 def _timed(timings: list[dict[str, Any]], name: str, execution: str, function: Callable[[], T]) -> T:
+    print(f"phase={name} state=start execution={execution}", flush=True)
     wall = time.perf_counter()
     cpu = time.process_time()
     token = ACTIVE_TIMINGS.set(timings)
@@ -73,13 +74,17 @@ def _timed(timings: list[dict[str, Any]], name: str, execution: str, function: C
         result = function()
     finally:
         ACTIVE_TIMINGS.reset(token)
-    timings.append(
-        {
-            "phase": name,
-            "execution": execution,
-            "wall_s": time.perf_counter() - wall,
-            "driver_cpu_s": time.process_time() - cpu,
-        }
+    timing = {
+        "phase": name,
+        "execution": execution,
+        "wall_s": time.perf_counter() - wall,
+        "driver_cpu_s": time.process_time() - cpu,
+    }
+    timings.append(timing)
+    print(
+        f"phase={name} state=done execution={execution} wall_s={timing['wall_s']:.3f} "
+        f"driver_cpu_s={timing['driver_cpu_s']:.3f}",
+        flush=True,
     )
     return result
 
