@@ -53,6 +53,9 @@ def _run_in_task_environment(argv: list[str], *wheels: str) -> int | None:
         )
         child_env = os.environ.copy()
         child_env[TASK_ENV_MARKER] = "1"
+        child_env["PYTHONPATH"] = os.pathsep.join(
+            entry for entry in child_env.get("PYTHONPATH", "").split(os.pathsep) if "cluster_libraries" not in entry
+        )
         return subprocess.run([str(python), str(Path(__file__).resolve()), *argv], env=child_env, check=False).returncode
     finally:
         shutil.rmtree(environment, ignore_errors=True)
