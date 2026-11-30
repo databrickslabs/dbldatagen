@@ -286,6 +286,10 @@ def _run_build(args: argparse.Namespace) -> int:
     seeds = [int(seed) for seed in args.seeds.split(",") if seed != ""]
     policy["fidelity_seeds"] = len(seeds)
     datasets = _datasets(args.suite, args.datasets)
+    from profiler_bench.catalog import REAL_DATASETS
+
+    synthetic_datasets = [dataset for dataset in datasets if dataset not in REAL_DATASETS]
+    real_datasets = [dataset for dataset in datasets if dataset in REAL_DATASETS]
     root = experiment_root(args.experiment_id)
     samples = root / "samples"
     cache = root / "cache"
@@ -305,8 +309,6 @@ def _run_build(args: argparse.Namespace) -> int:
     started = time.time()
     for case_index, dataset in enumerate(datasets):
         print(f"phase=dataset-start role={args.role} dataset={dataset}", flush=True)
-        from profiler_bench.catalog import REAL_DATASETS
-
         if dataset in REAL_DATASETS:
             _stage_real(dataset, args.tier, spark, cache)
         representative = None
@@ -362,14 +364,16 @@ def _run_build(args: argparse.Namespace) -> int:
     }
     atomic_json(root / f"{args.role}.json", role_meta)
     if args.role == "baseline":
-        atomic_json(root / "proposal.json", {"type": args.proposal_type, "targets": datasets})
+        atomic_json(root / "proposal.json", {"type": args.proposal_type, "targets": synthetic_datasets})
         atomic_json(
             root / "run.json",
             {
                 "experiment_id": args.experiment_id,
                 "control": False,
                 "suite": args.suite,
-                "datasets": datasets,
+                "datasets": synthetic_datasets,
+                "real_datasets": real_datasets,
+                "real_speed_tiers": [args.tier] if real_datasets else [],
                 "fidelity_tier": args.tier,
                 "speed_tiers": [args.tier],
                 "speed_samples_effective": {args.tier: speed_n},
@@ -519,10 +523,24 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
 
 
 def _evaluate(args: argparse.Namespace) -> int:
-    from profiler_bench.databricks.io import experiment_root
+    from profiler_bench.catalog import REAL_DATASETS
+    from profiler_bench.databricks.io import atomic_json, experiment_root
     from profiler_bench.evaluate.evaluate import evaluate_experiment
 
     root = experiment_root(args.experiment_id)
+    run_path = root / "run.json"
+    proposal_path = root / "proposal.json"
+    run = json.loads(run_path.read_text())
+    datasets = [str(dataset) for dataset in run.get("datasets", [])]
+    real = [dataset for dataset in datasets if dataset in REAL_DATASETS]
+    if real:
+        run["datasets"] = [dataset for dataset in datasets if dataset not in REAL_DATASETS]
+        run["real_datasets"] = sorted({*run.get("real_datasets", []), *real})
+        run["real_speed_tiers"] = run.get("real_speed_tiers") or list(run.get("speed_tiers", []))
+        atomic_json(run_path, run)
+        proposal = json.loads(proposal_path.read_text())
+        proposal["targets"] = [target for target in proposal.get("targets", []) if target not in REAL_DATASETS]
+        atomic_json(proposal_path, proposal)
     print(f"phase=evaluate-start experiment={args.experiment_id}", flush=True)
     evaluate_experiment(root)
     print(f"phase=evaluate-done experiment={args.experiment_id}", flush=True)

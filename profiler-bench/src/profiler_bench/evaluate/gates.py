@@ -1065,6 +1065,8 @@ def _paired_structure(records: Sequence[dict[str, Any]]) -> dict[str, list[float
     for record in records:
         if record.get("kind") != "fidelity" or not record.get("ok"):
             continue
+        if record.get("structure") is None:
+            continue
         key = (str(record["dataset"]), int(record["seed"]))
         by[key][str(record["role"])] = float(record["structure"])
     paired: dict[str, list[float]] = defaultdict(list)
