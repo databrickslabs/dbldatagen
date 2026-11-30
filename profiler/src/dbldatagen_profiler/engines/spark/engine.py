@@ -6,7 +6,8 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
-from math import isfinite
+from itertools import combinations
+from math import isfinite, sqrt
 from typing import Any
 
 import pyspark
@@ -14,6 +15,7 @@ from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
+from dbldatagen_profiler.engines.spark.conditioning import condition_relationships, key_columns
 from dbldatagen_profiler.model import (
     SPEC_VERSION,
     BooleanStats,
@@ -22,7 +24,9 @@ from dbldatagen_profiler.model import (
     Dependency,
     DistinctCount,
     EngineInfo,
+    FanOutStats,
     Histogram,
+    KeyCandidate,
     LengthStats,
     LogicalType,
     NumericStats,
@@ -30,6 +34,7 @@ from dbldatagen_profiler.model import (
     Profile,
     Quantile,
     QuasiIdentifierSet,
+    Relationship,
     StringStats,
     TableProfile,
     TemporalStats,
@@ -78,6 +83,13 @@ _MAX_PEARSON_CORRELATION = 0.999
 # efficiently. Each chunk is evaluated independently in schema order.
 _AGGREGATE_COLUMNS_PER_CHUNK = 25
 
+# Discovery is deliberately name-led and bounded. Exact verification prevents
+# documented-but-false identifiers from becoming keys, while the cap prevents
+# wide schemas from producing a quadratic number of Spark jobs.
+_MAX_KEY_CANDIDATES = 16
+_MAX_COMPOSITE_COLUMNS = 2
+_UNIQUE_NAME_CANDIDATES = frozenset({"country", "country_code", "email", "session_token", "sku", "uuid", "valid_from"})
+
 
 def profile_tables(
     tables: Mapping[str, DataFrame],
@@ -107,14 +119,20 @@ def profile_tables(
     policy = privacy or PrivacyPolicy()
     with _utc_session_time_zones(tables.values()):
         analyses = {name: analyze_table(frame) for name, frame in tables.items()} if detect_pii else {}
+        profiled_tables = [
+            _profile_table(name, frame, policy, analyses.get(name), pii_policy) for name, frame in tables.items()
+        ]
+        keyed_tables = _discover_keys(tables, profiled_tables)
+        relationships = _discover_relationships(tables, keyed_tables, policy)
+        published = _suppress_key_literals(keyed_tables, relationships)
+        relationships = condition_relationships(tables, published, relationships, policy)
         result = Profile(
             spec_version=SPEC_VERSION,
             created_at=datetime.now(timezone.utc),
             engine=EngineInfo(name="pyspark", version=pyspark.__version__),
             privacy=policy,
-            tables=[
-                _profile_table(name, frame, policy, analyses.get(name), pii_policy) for name, frame in tables.items()
-            ],
+            tables=published,
+            relationships=relationships or None,
         )
         return Profile.model_validate(result.model_dump(), context={"strict": True})
 
@@ -250,6 +268,287 @@ def _key_like_name(name: str) -> bool:
     """Returns whether a top-level column name conventionally denotes a key."""
     normalized = name.casefold()
     return normalized in {"id", "key"} or normalized.endswith(("_id", "_key"))
+
+
+def _key_candidate_name(name: str) -> bool:
+    """Returns whether a name is strong enough to justify exact key verification."""
+    normalized = name.casefold()
+    return (
+        _key_like_name(name)
+        or normalized in _UNIQUE_NAME_CANDIDATES
+        or normalized.endswith(("_code", "_no", "_number", "_sk"))
+    )
+
+
+def _single_key_candidate_name(name: str) -> bool:
+    """Returns whether a name is credible without a second key column."""
+    normalized = name.casefold()
+    return (
+        _key_like_name(name)
+        or normalized in (_UNIQUE_NAME_CANDIDATES - {"valid_from"})
+        or normalized.endswith(("_code", "_sk"))
+    )
+
+
+def _discover_keys(tables: Mapping[str, DataFrame], profiles: list[TableProfile]) -> list[TableProfile]:
+    """Discovers a bounded set of exact, non-null single and two-column keys."""
+    discovered = []
+    for table in profiles:
+        frame = tables[table.name]
+        if table.row_count == 0:
+            discovered.append(table)
+            continue
+        scalar_names = {
+            field.name
+            for field in frame.schema.fields
+            if not isinstance(
+                field.dataType, (T.ArrayType, T.MapType, T.StructType, *_variant_types(), *_spatial_types())
+            )
+        }
+        singles = [
+            column.name
+            for column in table.columns
+            if column.name in scalar_names
+            and _single_key_candidate_name(column.name)
+            and column.null_fraction == 0.0
+            and column.distinct_count is not None
+            and column.distinct_count.exact
+            and column.distinct_count.value == table.row_count
+        ]
+        singles.sort(key=lambda name: (_key_priority(table.name, [name]), name))
+        singles = singles[:_MAX_KEY_CANDIDATES]
+        verified: list[list[str]] = [[name] for name in singles]
+        pool = [
+            field.name
+            for field in frame.schema.fields
+            if field.name in scalar_names and _key_candidate_name(field.name) and field.name not in singles
+        ][:_MAX_KEY_CANDIDATES]
+        remaining = 0 if verified else _MAX_KEY_CANDIDATES
+        candidates = sorted(combinations(pool, _MAX_COMPOSITE_COLUMNS), key=_composite_priority)[:remaining]
+        if candidates:
+            expressions = []
+            for index, names in enumerate(candidates):
+                present = F.lit(True)
+                for name in names:
+                    present = present & frame[name].isNotNull()
+                expressions.extend(
+                    [
+                        F.count(F.when(present, 1)).alias(f"k{index}_present"),
+                        F.countDistinct(F.struct(*(frame[name] for name in names))).alias(f"k{index}_distinct"),
+                    ]
+                )
+            values = _collect_aggregate(frame, expressions)
+            verified.extend(
+                list(names)
+                for index, names in enumerate(candidates)
+                if int(values[f"k{index}_present"]) == table.row_count
+                and int(values[f"k{index}_distinct"]) == table.row_count
+            )
+        verified.sort(key=lambda names: (_key_priority(table.name, names), len(names), names))
+        primary = KeyCandidate(columns=verified[0], confidence=1.0) if verified else None
+        unique = [KeyCandidate(columns=names, confidence=1.0) for names in verified[1:]]
+        discovered.append(table.model_copy(update={"primary_key": primary, "unique_keys": unique or None}))
+    return discovered
+
+
+def _key_priority(table_name: str, columns: list[str]) -> tuple[int, int]:
+    singular = _singular_name(table_name)
+    normalized = [name.casefold() for name in columns]
+    preferred = {"id", "key", f"{singular}_id", f"{singular}_key"}
+    if len(columns) == 1 and normalized[0] in preferred:
+        rank = 0
+    elif len(columns) == 1 and normalized[0].endswith(("_code", "_sk")):
+        rank = 1
+    else:
+        rank = 2
+    return (rank, 0 if len(columns) == 1 else 1)
+
+
+def _composite_priority(columns: tuple[str, ...]) -> tuple[int, tuple[str, ...]]:
+    discriminator = any(
+        name.casefold() == "valid_from" or name.casefold().endswith(("_no", "_number")) for name in columns
+    )
+    return (0 if discriminator else 1, columns)
+
+
+def _singular_name(name: str) -> str:
+    normalized = name.casefold()
+    if normalized.endswith("ies"):
+        return f"{normalized[:-3]}y"
+    return normalized.removesuffix("s")
+
+
+def _discover_relationships(
+    tables: Mapping[str, DataFrame], profiles: list[TableProfile], privacy: PrivacyPolicy
+) -> list[Relationship]:
+    """Discovers exact, type-compatible inclusion dependencies to verified keys.
+
+    All name-matched child candidates of one parent key are verified in one Spark job.
+    """
+    by_name = {table.name: table for table in profiles}
+    relationships = []
+    for parent_name, parent_frame in tables.items():
+        parent_profile = by_name[parent_name]
+        parent_types = {field.name: field.dataType for field in parent_frame.schema.fields}
+        parent_keys = ([parent_profile.primary_key] if parent_profile.primary_key else []) + (
+            parent_profile.unique_keys or []
+        )
+        for parent_key in parent_keys:
+            candidates = []
+            for child_name, child_frame in tables.items():
+                if child_name == parent_name:
+                    continue
+                child_types = {field.name: field.dataType for field in child_frame.schema.fields}
+                child_columns = _matching_child_columns(by_name[child_name], parent_name, parent_key.columns)
+                if child_columns is not None and all(
+                    _relationship_types_compatible(child_types[child], parent_types[parent])
+                    for child, parent in zip(child_columns, parent_key.columns, strict=True)
+                ):
+                    candidates.append((child_name, child_columns))
+            if candidates:
+                relationships.extend(
+                    _verify_relationships(
+                        tables, candidates, parent_name, parent_key.columns, parent_profile.row_count, privacy
+                    )
+                )
+    relationships.sort(key=lambda rel: (rel.child_table, rel.child_columns, rel.parent_table, rel.parent_columns))
+    return relationships
+
+
+def _matching_child_columns(child: TableProfile, parent_table: str, parent_columns: list[str]) -> list[str] | None:
+    """Returns child columns whose names tie them to the parent key, ignoring bare generic names like `id`."""
+    names = [column.name for column in child.columns]
+    generic = {"id", "key"}
+    if all(name in names for name in parent_columns) and not all(name.casefold() in generic for name in parent_columns):
+        return list(parent_columns)
+    if len(parent_columns) != 1:
+        return None
+    parent_column = parent_columns[0].casefold()
+    singular = _singular_name(parent_table)
+    identities = {f"{singular}_id", f"{singular}_key"} | ({parent_column} - generic)
+    parts = parent_column.split("_")
+    if len(parts) > 2:
+        identities.add("_".join(parts[1:]))
+    identities.update(identity.replace("address", "addr") for identity in tuple(identities))
+    match = next(
+        (
+            name
+            for name in names
+            if any(name.casefold() == identity or name.casefold().endswith(f"_{identity}") for identity in identities)
+        ),
+        None,
+    )
+    return [match] if match is not None else None
+
+
+def _relationship_types_compatible(child: T.DataType, parent: T.DataType) -> bool:
+    if child == parent:
+        return True
+    integral = (T.ByteType, T.ShortType, T.IntegerType, T.LongType)
+    return isinstance(child, integral) and isinstance(parent, integral)
+
+
+def _verify_relationships(
+    tables: Mapping[str, DataFrame],
+    candidates: list[tuple[str, list[str]]],
+    parent_name: str,
+    parent_columns: list[str],
+    parent_count: int,
+    privacy: PrivacyPolicy,
+) -> list[Relationship]:
+    """Verifies every candidate for one parent key in one Spark job; keeps exact, non-empty inclusions.
+
+    The parent key is a verified non-null unique key, so it has `parent_count` distinct values.
+    """
+    keys = [f"__k{index}" for index in range(len(parent_columns))]
+    tagged = []
+    for index, (child_name, child_columns) in enumerate(candidates):
+        child = tables[child_name]
+        present = F.lit(True)
+        for name in child_columns:
+            present = present & child[name].isNotNull()
+        tagged.append(child.where(present).select(F.lit(index).alias("cand"), *key_columns(child, child_columns, keys)))
+    union = tagged[0]
+    for frame in tagged[1:]:
+        union = union.unionByName(frame)
+    parent = tables[parent_name].select(*key_columns(tables[parent_name], parent_columns, keys), F.lit(1).alias("hit"))
+    matched = F.col("hit").isNotNull()
+    rows = (
+        union.groupBy("cand", *keys)
+        .agg(F.count(F.lit(1)).alias("n"))
+        .join(parent, keys, "left")
+        .groupBy("cand")
+        .agg(
+            F.sum("n").alias("rows"),
+            F.sum(F.when(~matched, F.col("n"))).alias("unmatched"),
+            F.count(F.when(matched, 1)).alias("keys"),
+            F.min(F.when(matched, F.col("n"))).alias("min"),
+            F.max(F.when(matched, F.col("n"))).alias("max"),
+            F.sum(F.when(matched, F.col("n") * F.col("n"))).alias("squares"),
+        )
+        .collect()
+    )
+    relationships = []
+    for row in sorted(rows, key=lambda item: item["cand"]):
+        if not row["rows"] or row["unmatched"]:
+            continue
+        child_name, child_columns = candidates[row["cand"]]
+        fan_out = None
+        if parent_count >= privacy.min_value_count:
+            children = int(row["rows"])
+            variance = (
+                (int(row["squares"]) - children * children / parent_count) / (parent_count - 1)
+                if parent_count > 1
+                else None
+            )
+            fan_out = FanOutStats(
+                min=int(row["min"]) if int(row["keys"]) == parent_count else 0,
+                max=int(row["max"]),
+                mean=children / parent_count,
+                stddev=sqrt(max(0.0, variance)) if variance is not None else None,
+            )
+        relationships.append(
+            Relationship(
+                child_table=child_name,
+                child_columns=child_columns,
+                parent_table=parent_name,
+                parent_columns=parent_columns,
+                coverage=1.0,
+                confidence=1.0,
+                fan_out=fan_out,
+            )
+        )
+    return relationships
+
+
+def _suppress_key_literals(tables: list[TableProfile], relationships: list[Relationship]) -> list[TableProfile]:
+    """Removes exact literals from every discovered key and foreign-key column."""
+    references: dict[str, set[str]] = {table.name: set() for table in tables}
+    for table in tables:
+        for key in ([table.primary_key] if table.primary_key else []) + (table.unique_keys or []):
+            references[table.name].update(key.columns)
+    for relationship in relationships:
+        references[relationship.child_table].update(relationship.child_columns)
+        references[relationship.parent_table].update(relationship.parent_columns)
+    result = []
+    for table in tables:
+        columns = []
+        for column in table.columns:
+            if column.name not in references[table.name]:
+                columns.append(column)
+                continue
+            updates: dict[str, Any] = {}
+            if column.numeric is not None:
+                updates["numeric"] = column.numeric.model_copy(
+                    update={"min": None, "max": None, "quantiles": None, "histogram": None}
+                )
+            if column.temporal is not None:
+                updates["temporal"] = column.temporal.model_copy(update={"min": None, "max": None, "quantiles": None})
+            if column.string is not None:
+                updates["string"] = column.string.model_copy(update={"top_values": None})
+            columns.append(column.model_copy(update=updates) if updates else column)
+        result.append(table.model_copy(update={"columns": columns}))
+    return result
 
 
 def _pearson_value(column: Column, data_type: T.DataType) -> Column:

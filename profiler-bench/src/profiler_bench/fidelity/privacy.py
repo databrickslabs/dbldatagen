@@ -51,6 +51,10 @@ from dbldatagen_profiler.model import (
     Cardinality,
     ColumnProfile,
     ComparisonConstraint,
+    ConditionedFanOutStats,
+    ConditionedValue,
+    ConditioningBin,
+    ConditioningCell,
     DependenceMethod,
     Dependency,
     DistinctCount,
@@ -70,6 +74,7 @@ from dbldatagen_profiler.model import (
     Quantile,
     RangeConstraint,
     Relationship,
+    RelationshipConditioning,
     SamplingInfo,
     Semantic,
     SemanticEvidence,
@@ -741,6 +746,11 @@ _OBJECT_FIELDS: dict[str, frozenset[str]] = {
     "Dependency": frozenset(Dependency.model_fields),
     "Relationship": frozenset(Relationship.model_fields),
     "FanOutStats": frozenset(FanOutStats.model_fields),
+    "RelationshipConditioning": frozenset(RelationshipConditioning.model_fields),
+    "ConditioningCell": frozenset(ConditioningCell.model_fields),
+    "ConditionedFanOutStats": frozenset(ConditionedFanOutStats.model_fields),
+    "ConditionedValue": frozenset(ConditionedValue.model_fields),
+    "ConditioningBin": frozenset(ConditioningBin.model_fields),
     "Semantic": frozenset(Semantic.model_fields),
     "SemanticEvidence": frozenset(SemanticEvidence.model_fields),
 }
@@ -795,10 +805,13 @@ def _is_iso8601(value: str) -> bool:
 
 
 def _is_literal_audit_path(path: str) -> bool:
-    """Returns whether `path` is a top_values or enumeration literal (governed by the k-threshold audit)."""
+    """Returns whether `path` is a top_values, enumeration, or conditioning literal (k-threshold audit)."""
     return bool(
         re.search(r"\.top_values\[\d+\]\.value$", path)
         or re.search(r"\.check_constraints\[\d+\]\.values\[\d+\]$", path)
+        or re.search(r"\.conditioning\.cells\[\d+\]\.parent_value$", path)
+        or re.search(r"\.conditioning\.cells\[\d+\]\.parent_bin\.(lower|upper)$", path)
+        or re.search(r"\.conditioning\.cells\[\d+\]\.child_values\[\d+\]\.value$", path)
     )
 
 
@@ -875,6 +888,8 @@ _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
     ".relationships": _OBJECT_FIELDS["Relationship"],
     ".unique_keys": _OBJECT_FIELDS["KeyCandidate"],
     ".evidence": _OBJECT_FIELDS["SemanticEvidence"],
+    ".cells": _OBJECT_FIELDS["ConditioningCell"],
+    ".child_values": _OBJECT_FIELDS["ConditionedValue"],
 }
 _NESTED_OBJECT_FIELDS = {
     "engine": _OBJECT_FIELDS["EngineInfo"],
@@ -891,8 +906,19 @@ _NESTED_OBJECT_FIELDS = {
     "histogram": _OBJECT_FIELDS["Histogram"],
     "primary_key": _OBJECT_FIELDS["KeyCandidate"],
     "fan_out": _OBJECT_FIELDS["FanOutStats"],
+    "conditioning": _OBJECT_FIELDS["RelationshipConditioning"],
+    "parent_bin": _OBJECT_FIELDS["ConditioningBin"],
     "semantic": _OBJECT_FIELDS["Semantic"],
 }
+
+
+def _child_object_fields(key: str, parent_fields: frozenset[str] | None) -> frozenset[str] | None:
+    """Returns the model fields for a nested object, resolving Relationship vs conditioning `fan_out`."""
+    if key == "fan_out" and parent_fields == _OBJECT_FIELDS["ConditioningCell"]:
+        return _OBJECT_FIELDS["ConditionedFanOutStats"]
+    return _NESTED_OBJECT_FIELDS.get(key, parent_fields)
+
+
 _CONSTRAINT_FIELDS = {
     "range": _OBJECT_FIELDS["RangeConstraint"],
     "enumeration": _OBJECT_FIELDS["EnumerationConstraint"],
@@ -905,10 +931,12 @@ _MODEL_CLASSES = (
     Profile, EngineInfo, PrivacyPolicy, SourceInfo, SamplingInfo, TableProfile, ColumnProfile, DistinctCount,
     NumericStats, StringStats, TemporalStats, BooleanStats, LengthStats, Pattern, ValueFrequency, Quantile, Histogram,
     KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint, ExpressionConstraint, Dependency,
-    Relationship, FanOutStats, Semantic, SemanticEvidence,
+    Relationship, FanOutStats, RelationshipConditioning, ConditioningCell, ConditionedFanOutStats, ConditionedValue,
+    ConditioningBin, Semantic, SemanticEvidence,
 )  # fmt: skip
 _REFERENCE_RE = re.compile(
-    r"\.(columns|column|child_columns|parent_columns|child_table|parent_table|left|right)(\[\d+\])?$"
+    r"\.(columns|column|child_columns|parent_columns|child_column|parent_column|child_table|parent_table|left|right)"
+    r"(\[\d+\])?$"
 )
 
 
@@ -984,7 +1012,7 @@ def _structural_paths(dump: object, real: Mapping[str, DataFrame]) -> frozenset[
             if fields == _OBJECT_FIELDS["ColumnProfile"] and isinstance(node.get("name"), str):
                 column = node["name"] if depth <= 1 else f"{column}.{node['name']}"
             for key, value in node.items():
-                walk(value, f"{path}.{key}", _NESTED_OBJECT_FIELDS.get(key, fields), table, column, depth)
+                walk(value, f"{path}.{key}", _child_object_fields(key, fields), table, column, depth)
 
     walk(dump, "$", _OBJECT_FIELDS["Profile"], None, None, 0)
     return frozenset(found)
@@ -1092,7 +1120,7 @@ def _walk_closed_strings(
         _walk_closed_strings(
             value,
             child_path,
-            _NESTED_OBJECT_FIELDS.get(key, allowed_keys),
+            _child_object_fields(key, allowed_keys),
             current_table,
             current_column,
             column_depth,
@@ -1701,8 +1729,10 @@ def _k_violations(
 ) -> dict[str, float]:
     """Counts literal values of the profile held by fewer than `privacy.min_value_count` real rows, per source.
 
-    Sources are `top_values`, enumeration constraints, and — on non-sensitive columns — per-branch small-language
-    matches and required literals (see `_PatternRisk`). Sensitive-column patterns are gated by the structural rule.
+    Sources are `top_values`, enumeration constraints, relationship conditioning cell supports (parent cell size,
+    contributing parents, child value rows and distinct parents), and — on non-sensitive columns — per-branch
+    small-language matches and required literals (see `_PatternRisk`). Sensitive-column patterns are gated by the
+    structural rule.
     """
     k = profile.privacy.min_value_count
     limits = config.privacy
@@ -1756,11 +1786,178 @@ def _k_violations(
                 .count()
                 .collect()
             }
-            rare = sum(1 for literal in set(literals) if counts.get(literal, 0) < k)
+            rare = float(sum(1 for literal in set(literals) if counts.get(literal, 0) < k))
             if rare:
                 violations[f"{table.name}.{label}"] = float(rare)
+    for key, rare in _conditioning_k_violations(profile, real, k).items():
+        violations[key] = rare
     if budget_hits:
         violations["regex_budget_exceeded"] = float(budget_hits)
+    return violations
+
+
+def _parents_in_conditioning_cell(
+    parent: DataFrame,
+    column: str,
+    cell: ConditioningCell,
+    *,
+    first_edge: object | None,
+    last_edge: object | None,
+    generalized_outer_edges: bool,
+) -> DataFrame:
+    """Returns parent rows that fall in `cell` (exact value, or histogram bin).
+
+    Last bins are upper-inclusive. When `generalized_outer_edges` is true, the published first/last edges lie
+    outside the data, so the first bin is unbounded below and the last bin unbounded above — otherwise a safe
+    outer-bin cell can under-count and fail the k audit.
+    """
+    col = F.col(identifier(column))
+    if cell.parent_value is not None:
+        return parent.where(col == F.lit(cell.parent_value))
+    assert cell.parent_bin is not None
+    lower, upper = cell.parent_bin.lower, cell.parent_bin.upper
+    if generalized_outer_edges and first_edge is not None and lower == first_edge:
+        in_bin = col < F.lit(upper)
+    elif generalized_outer_edges and last_edge is not None and upper == last_edge:
+        in_bin = col >= F.lit(lower)
+    else:
+        in_bin = (col >= F.lit(lower)) & (col < F.lit(upper))
+        if last_edge is not None and upper == last_edge:
+            in_bin = in_bin | (col == F.lit(upper))
+    return parent.where(in_bin)
+
+
+def _conditioning_label(relationship: Relationship, index: int | None = None) -> str:
+    base = f"{relationship.child_table}{list(relationship.child_columns)}->" f"{relationship.parent_table}.conditioning"
+    return base if index is None else f"{base}[{index}]"
+
+
+def _conditioning_frames(
+    relationship: Relationship, real: Mapping[str, DataFrame]
+) -> tuple[DataFrame, DataFrame | None] | None:
+    """Returns `(parent, child)` frames for a conditioned relationship, or None when a required table/column is missing."""
+    conditioning = relationship.conditioning
+    assert conditioning is not None
+    parent_keys = list(relationship.parent_columns)
+    child_keys = list(relationship.child_columns)
+    needs_child = (
+        any(cell.fan_out.contributing_parents is not None or cell.child_values for cell in conditioning.cells)
+        or conditioning.child_column is not None
+    )
+    parent = real.get(relationship.parent_table)
+    if parent is None or conditioning.parent_column not in parent.columns:
+        return None
+    if any(name not in parent.columns for name in parent_keys):
+        return None
+    if not needs_child:
+        return parent, None
+    child = real.get(relationship.child_table)
+    needs_child_column = conditioning.child_column is not None and any(cell.child_values for cell in conditioning.cells)
+    if child is None or any(name not in child.columns for name in child_keys):
+        return None
+    if needs_child_column and conditioning.child_column not in child.columns:
+        return None
+    return parent, child
+
+
+def _conditioning_cell_rare(
+    cell: ConditioningCell,
+    *,
+    parent: DataFrame,
+    child: DataFrame | None,
+    parent_column: str,
+    child_column: str | None,
+    parent_keys: Sequence[str],
+    child_keys: Sequence[str],
+    first_edge: object | None,
+    last_edge: object | None,
+    generalized_outer_edges: bool,
+    k: int,
+) -> int:
+    """Returns how many k-supports fail for one conditioning cell against the real tables."""
+    rare = 0
+    parents_in_cell = _parents_in_conditioning_cell(
+        parent,
+        parent_column,
+        cell,
+        first_edge=first_edge,
+        last_edge=last_edge,
+        generalized_outer_edges=generalized_outer_edges,
+    )
+    if parents_in_cell.count() < k:
+        rare += 1
+    key_aliases = [f"__p{i}" for i in range(len(parent_keys))]
+    parents_keyed = parents_in_cell.select(
+        *(F.col(identifier(name)).alias(alias) for name, alias in zip(parent_keys, key_aliases, strict=True))
+    )
+    if cell.fan_out.contributing_parents is not None:
+        assert child is not None
+        child_keyed = child.select(
+            *(F.col(identifier(name)).alias(alias) for name, alias in zip(child_keys, key_aliases, strict=True))
+        ).dropna()
+        contributing = parents_keyed.join(child_keyed, key_aliases, "inner").select(*key_aliases).distinct()
+        if contributing.count() < k:
+            rare += 1
+    if cell.child_values:
+        assert child is not None and child_column is not None
+        child_frame = child.select(
+            *(F.col(identifier(name)).alias(alias) for name, alias in zip(child_keys, key_aliases, strict=True)),
+            F.col(identifier(child_column)).alias("__cv"),
+        )
+        joined = parents_keyed.join(child_frame, key_aliases, "inner")
+        for item in cell.child_values:
+            matched = joined.where(F.col("__cv") == F.lit(item.value))
+            if matched.count() < k:
+                rare += 1
+            if matched.select(*key_aliases).distinct().count() < k:
+                rare += 1
+    return rare
+
+
+def _conditioning_k_violations(profile: Profile, real: Mapping[str, DataFrame], k: int) -> dict[str, float]:
+    """Counts conditioning cells whose real parent/child supports fall below `k`, per the model rules.
+
+    Audits `parent_count`, optional `contributing_parents`, and each child value's row and distinct-parent counts
+    against the real tables. Missing parent/child tables or columns fail closed. Declared sub-k cells are already
+    rejected by profile validation.
+    """
+    tables = {table.name: table for table in profile.tables}
+    violations: dict[str, float] = {}
+    for relationship in profile.relationships or []:
+        conditioning = relationship.conditioning
+        if conditioning is None:
+            continue
+        frames = _conditioning_frames(relationship, real)
+        if frames is None:
+            violations[_conditioning_label(relationship)] = 1.0
+            continue
+        parent, child = frames
+        parent_profile = tables.get(relationship.parent_table)
+        column_profile = (
+            next((c for c in parent_profile.columns if c.name == conditioning.parent_column), None)
+            if parent_profile
+            else None
+        )
+        histogram = column_profile.numeric.histogram if column_profile and column_profile.numeric else None
+        first_edge = histogram.edges[0] if histogram and histogram.edges else None
+        last_edge = histogram.edges[-1] if histogram and histogram.edges else None
+        generalized = bool(histogram.generalized_outer_edges) if histogram else False
+        for index, cell in enumerate(conditioning.cells):
+            rare = _conditioning_cell_rare(
+                cell,
+                parent=parent,
+                child=child,
+                parent_column=conditioning.parent_column,
+                child_column=conditioning.child_column,
+                parent_keys=list(relationship.parent_columns),
+                child_keys=list(relationship.child_columns),
+                first_edge=first_edge,
+                last_edge=last_edge,
+                generalized_outer_edges=generalized,
+                k=k,
+            )
+            if rare:
+                violations[_conditioning_label(relationship, index)] = float(rare)
     return violations
 
 

@@ -6,11 +6,19 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 from dbldatagen_profiler.engines.spark import profile_tables
-from dbldatagen_profiler.model import Profile
+from dbldatagen_profiler.model import (
+    ConditionedFanOutStats,
+    ConditioningBin,
+    ConditioningCell,
+    Profile,
+    Relationship,
+    RelationshipConditioning,
+)
 from profiler_bench.catalog import DATASETS, load, materialize
 from profiler_bench.catalog.manifest import Column, Table
 from profiler_bench.fidelity import PrivacyScore, privacy, regex, score_privacy, stats
@@ -542,6 +550,255 @@ def test_generalized_sensitive_pattern_and_shared_sku_literal_pass(
     broad = _with_patterns(broad, "products", "sku", [r"[A-Z]{3}-\d{4}"])
     score = score_privacy(real, _independent(spark), broad, materialize("retail", "xs", 0).manifest)
     assert score.passed, [c for c in score.checks if not c.passed]
+
+
+def _country_counts(real: dict[str, DataFrame]) -> dict[str, int]:
+    return {r["country"]: int(r["count"]) for r in real["customers"].groupBy("country").count().collect()}
+
+
+def _status_counts(real: dict[str, DataFrame]) -> dict[str, int]:
+    return {r["status"]: int(r["count"]) for r in real["orders"].groupBy("status").count().collect()}
+
+
+def _with_conditioning(profile: Profile, real: dict[str, DataFrame]) -> Profile:
+    """Returns a profile with k-safe orders→customers conditioning on country/status."""
+    data = profile.model_dump(mode="json")
+    countries = _country_counts(real)
+    statuses = _status_counts(real)
+    k = profile.privacy.min_value_count
+    customers = next(t for t in data["tables"] if t["name"] == "customers")
+    orders = next(t for t in data["tables"] if t["name"] == "orders")
+    country_col = next(c for c in customers["columns"] if c["name"] == "country")
+    status_col = next(c for c in orders["columns"] if c["name"] == "status")
+    chosen_country = next(v for v, c in sorted(countries.items(), key=lambda item: -item[1]) if c >= k)
+    chosen_status = next(v for v, c in sorted(statuses.items(), key=lambda item: -item[1]) if c >= k)
+    country_n = countries[chosen_country]
+    status_n = statuses[chosen_status]
+    country_col["string"] = {
+        **(country_col.get("string") or {}),
+        "top_values": [{"value": chosen_country, "frequency": country_n / customers["row_count"]}],
+    }
+    status_col["string"] = {
+        **(status_col.get("string") or {}),
+        "top_values": [{"value": chosen_status, "frequency": status_n / orders["row_count"]}],
+    }
+    data["relationships"] = [
+        {
+            "child_table": "orders",
+            "child_columns": ["customer_id"],
+            "parent_table": "customers",
+            "parent_columns": ["customer_id"],
+            "coverage": 1.0,
+            "conditioning": {
+                "parent_column": "country",
+                "child_column": "status",
+                "cells": [
+                    {
+                        "parent_value": chosen_country,
+                        "parent_count": country_n,
+                        "fan_out": {"mean": 2.0, "contributing_parents": country_n, "stddev": 0.5},
+                        "child_values": [{"value": chosen_status, "count": status_n, "parent_count": country_n}],
+                    }
+                ],
+            },
+        }
+    ]
+    return Profile.model_validate(data)
+
+
+def test_safe_conditioning_passes_privacy_guard(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    conditioned = _with_conditioning(profile, real)
+    assert privacy._unexpected_profile_strings(conditioned, real) == {}
+    dump = conditioned.model_dump(mode="json")
+    structural = privacy._structural_paths(dump, real)
+    assert any(p.endswith(".conditioning.parent_column") for p in structural)
+    assert any(p.endswith(".conditioning.child_column") for p in structural)
+    assert not any(".parent_value" in p or ".child_values[" in p for p in structural)
+    score = score_privacy(real, _independent(spark), conditioned, materialize("retail", "xs", 0).manifest)
+    assert score.passed, [c for c in score.checks if not c.passed]
+
+
+def test_conditioning_fake_column_fails_closed_strings(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    safe = _with_conditioning(profile, real)
+    data = safe.model_dump(mode="json")
+    data["relationships"][0]["conditioning"]["parent_column"] = "not_a_real_column"
+    unexpected = privacy._unexpected_profile_strings(safe, real, data=data)
+    assert unexpected["unexpected_profile_string"] >= 1.0
+    assert any(
+        key.endswith(".conditioning.parent_column")
+        for key in unexpected
+        if key.startswith("unexpected_profile_string:")
+    )
+    structural = privacy._structural_paths(data, real)
+    assert not any(p.endswith(".conditioning.parent_column") for p in structural)
+
+
+def test_conditioning_planted_sensitive_value_fails(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    email = real["customers"].orderBy("customer_id").collect()[0]["email"]
+    data = _with_conditioning(profile, real).model_dump(mode="json")
+    cell = data["relationships"][0]["conditioning"]["cells"][0]
+    cell["parent_value"] = email
+    customers = next(t for t in data["tables"] if t["name"] == "customers")
+    country = next(c for c in customers["columns"] if c["name"] == "country")
+    country["string"]["top_values"] = [{"value": email, "frequency": 1.0}]
+    leaky = Profile.model_validate(data)
+    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    detail = {c.name: c for c in score.checks}
+    assert not detail["profile.sensitive_value_leaks"].passed
+    assert not score.passed
+
+
+def test_conditioning_sub_k_cell_fails_k_threshold(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    data = _with_conditioning(profile, real).model_dump(mode="json")
+    customers = next(t for t in data["tables"] if t["name"] == "customers")
+    country = next(c for c in customers["columns"] if c["name"] == "country")
+    rare = "ZZ"
+    k = profile.privacy.min_value_count
+    country["string"]["top_values"] = [{"value": rare, "frequency": max(k, 10) / customers["row_count"]}]
+    cell = data["relationships"][0]["conditioning"]["cells"][0]
+    cell["parent_value"] = rare
+    cell["parent_count"] = k
+    cell["fan_out"]["contributing_parents"] = k
+    cell["child_values"][0]["parent_count"] = k
+    planted = real["customers"].withColumn(
+        "country",
+        F.when(F.row_number().over(Window.orderBy("customer_id")) == 1, F.lit(rare)).otherwise(F.col("country")),
+    )
+    frames = {**real, "customers": planted}
+    leaky = Profile.model_validate(data)
+    score = score_privacy(frames, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    detail = {c.name: c for c in score.checks}
+    assert not detail["profile.k_threshold"].passed
+    assert any("conditioning" in key for key in detail["profile.k_threshold"].detail)
+    assert not score.passed
+
+
+def test_conditioning_unpublished_value_fails_validation(real: dict[str, DataFrame], profile: Profile) -> None:
+    data = _with_conditioning(profile, real).model_dump(mode="json")
+    data["relationships"][0]["conditioning"]["cells"][0]["parent_value"] = "unpublished-country"
+    with pytest.raises(ValidationError):
+        Profile.model_validate(data)
+
+
+def _bin_conditioning_profile(
+    *,
+    edges: list[int],
+    generalized_outer_edges: bool,
+    parent_count: int,
+    k: int = 2,
+    first_bin: bool = False,
+) -> Profile:
+    """Minimal profile with one parent_bin conditioning cell on a histogram bin.
+
+    Attaches conditioning via `model_copy` so the guard can be tested independently of the feat-tip
+    `zip(..., strict=True)` histogram-bin check (fixed in rsi-0018).
+    """
+    lower, upper = (edges[0], edges[1]) if first_bin else (edges[-2], edges[-1])
+    encoded = [str(edge) for edge in edges]
+    bins = len(edges) - 1
+    counts = [parent_count] + [2] * (bins - 1) if first_bin else [2] * (bins - 1) + [parent_count]
+    base = Profile.model_validate(
+        {
+            "spec_version": "0.4.0",
+            "created_at": "2024-01-01T00:00:00Z",
+            "engine": {"name": "pyspark", "version": "4.0.0"},
+            "privacy": {"min_value_count": k},
+            "tables": [
+                {
+                    "name": "parent",
+                    "row_count": parent_count + 2,
+                    "columns": [
+                        {
+                            "name": "id",
+                            "logical_type": "int64",
+                            "source_type": "bigint",
+                            "nullable": False,
+                            "null_fraction": 0.0,
+                        },
+                        {
+                            "name": "bucket",
+                            "logical_type": "int64",
+                            "source_type": "bigint",
+                            "nullable": False,
+                            "null_fraction": 0.0,
+                            "numeric": {
+                                "histogram": {
+                                    "edges": encoded,
+                                    "counts": counts,
+                                    "generalized_outer_edges": generalized_outer_edges,
+                                }
+                            },
+                        },
+                    ],
+                    "primary_key": {"columns": ["id"], "confidence": 1.0},
+                },
+                {
+                    "name": "child",
+                    "row_count": parent_count,
+                    "columns": [
+                        {
+                            "name": "parent_id",
+                            "logical_type": "int64",
+                            "source_type": "bigint",
+                            "nullable": False,
+                            "null_fraction": 0.0,
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+    cell = ConditioningCell(
+        parent_bin=ConditioningBin(lower=str(lower), upper=str(upper)),
+        parent_count=parent_count,
+        fan_out=ConditionedFanOutStats(mean=1.0, contributing_parents=parent_count, stddev=0.0),
+    )
+    relationship = Relationship(
+        child_table="child",
+        child_columns=["parent_id"],
+        parent_table="parent",
+        parent_columns=["id"],
+        coverage=1.0,
+        conditioning=RelationshipConditioning(parent_column="bucket", cells=[cell]),
+    )
+    return base.model_copy(update={"relationships": [relationship]})
+
+
+def test_conditioning_histogram_bin_last_edge_and_missing_column(spark: SparkSession) -> None:
+    """Last-bin cells count the inclusive edge; generalized outer edges stay unbounded; missing columns fail closed."""
+    k = 2
+    # Exact last edge: value == upper must count in the last bin.
+    exact = _bin_conditioning_profile(edges=[0, 10, 20], generalized_outer_edges=False, parent_count=3, k=k)
+    parents = spark.createDataFrame([(i, 20 if i < 3 else 5) for i in range(5)], "id long, bucket long")
+    children = spark.createDataFrame([(i,) for i in range(3)], "parent_id long")
+    assert privacy._conditioning_k_violations(exact, {"parent": parents, "child": children}, k) == {}
+
+    # Generalized last edge lies above the data; unbounded-above counting still covers the cell.
+    generalized = _bin_conditioning_profile(edges=[0, 10, 30], generalized_outer_edges=True, parent_count=3, k=k)
+    wide = spark.createDataFrame([(i, 12 + i) for i in range(3)] + [(3, 5), (4, 5)], "id long, bucket long")
+    assert privacy._conditioning_k_violations(generalized, {"parent": wide, "child": children}, k) == {}
+
+    # A value past the published upper still counts when outer edges are generalized (no false under-count).
+    past = spark.createDataFrame([(0, 12), (1, 35), (2, 35), (3, 5), (4, 5)], "id long, bucket long")
+    assert privacy._conditioning_k_violations(generalized, {"parent": past, "child": children}, k) == {}
+
+    # Generalized first bin is unbounded below so values under the published lower edge still count.
+    first = _bin_conditioning_profile(
+        edges=[10, 20, 30], generalized_outer_edges=True, parent_count=3, k=k, first_bin=True
+    )
+    low = spark.createDataFrame([(0, -1), (1, 0), (2, 15), (3, 25), (4, 25)], "id long, bucket long")
+    assert privacy._conditioning_k_violations(first, {"parent": low, "child": children}, k) == {}
+
+    missing = privacy._conditioning_k_violations(exact, {"parent": parents.drop("bucket"), "child": children}, k)
+    assert missing and all("conditioning" in key for key in missing)
 
 
 def test_dcr_collects_full_synth_rows_before_projecting(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:

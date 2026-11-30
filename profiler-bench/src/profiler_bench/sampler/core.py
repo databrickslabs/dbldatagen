@@ -23,9 +23,12 @@ from dbldatagen_profiler.model import (
     Cardinality,
     ColumnProfile,
     ComparisonConstraint,
+    ConditionedFanOutStats,
+    ConditioningCell,
     DependenceMethod,
     EnumerationConstraint,
     ExpressionConstraint,
+    FanOutStats,
     LengthStats,
     LogicalType,
     Profile,
@@ -62,7 +65,7 @@ def sample(profile: Profile, spark: SparkSession, *, seed: int, scale: float = 1
         candidate_count = count * 4 if _expression_constraints(table) else count
         columns = _generate_table(table, candidate_count, seed, report)
         _apply_constraints(table, columns, report)
-        _apply_relationships(table, columns, values, relationships, seed, report)
+        _apply_relationships(table, columns, values, tables_by_name, relationships, seed, report)
         protected = {
             name
             for relationship in relationships
@@ -563,6 +566,7 @@ def _apply_relationships(
     table: TableProfile,
     columns: dict[str, list[Any]],
     parent_values: dict[str, dict[str, list[Any]]],
+    table_profiles: dict[str, TableProfile],
     relationships: list[Relationship],
     seed: int,
     report: ReportBuilder,
@@ -589,6 +593,15 @@ def _apply_relationships(
         covered_positions = positions[:covered]
         uncovered_positions = positions[covered:]
         indexes, fanout_used = _fanout_indexes(covered, len(parents), relationship, rng)
+        conditioned_used = False
+        parent_cells: list[ConditioningCell | None] | None = None
+        if relationship.conditioning is not None:
+            parent_cells = _parent_conditioning_cells(
+                relationship, parents, parent_values, table_profiles[relationship.parent_table]
+            )
+            indexes, conditioned_used, fanout_used = _conditioned_fanout_indexes(
+                covered, parent_cells, relationship, rng
+            )
         if not parents:
             for child_name in relationship.child_columns:
                 report.add(f"{table.name}.{child_name}", "unmet", "relationship.parent_key")
@@ -602,7 +615,170 @@ def _apply_relationships(
                 report.add(path, "used" if fanout_used else "ignored", "relationship.fan_out")
                 if fanout_used:
                     report.add(path, "approximated", "relationship.fan_out.discretized")
+            if conditioned_used:
+                report.add(path, "used", "relationship.conditioning.fan_out")
+                report.add(path, "approximated", "relationship.conditioning.fan_out.discretized")
+        _apply_conditioned_child(table, columns, relationship, covered_positions, indexes, parent_cells, rng, report)
         _exclude_parent_keys(table, columns, relationship, parents, uncovered_positions)
+
+
+def _parent_conditioning_cells(
+    relationship: Relationship,
+    parents: list[tuple[Any, ...]],
+    parent_values: dict[str, dict[str, list[Any]]],
+    parent_profile: TableProfile,
+) -> list[ConditioningCell | None]:
+    conditioning = relationship.conditioning
+    assert conditioning is not None
+    parent_columns = parent_values[relationship.parent_table]
+    keys = zip(*(parent_columns[name] for name in relationship.parent_columns), strict=True)
+    attributes = parent_columns[conditioning.parent_column]
+    attribute_by_key = dict(zip(keys, attributes, strict=True))
+    column = next(item for item in parent_profile.columns if item.name == conditioning.parent_column)
+    histogram = column.numeric.histogram if column.numeric else None
+    last_edge = _literal(histogram.edges[-1], column) if histogram is not None else None
+    return [_conditioning_cell(attribute_by_key[parent], conditioning.cells, column, last_edge) for parent in parents]
+
+
+def _conditioning_cell(
+    value: bool | int | float | str | Decimal | None,
+    cells: list[ConditioningCell],
+    column: ColumnProfile,
+    last_edge: bool | int | float | str | Decimal | None,
+) -> ConditioningCell | None:
+    if value is None:
+        return None
+    for cell in cells:
+        if cell.parent_value is not None and value == _literal(cell.parent_value, column):
+            return cell
+        if cell.parent_bin is not None:
+            lower = _literal(cell.parent_bin.lower, column)
+            upper = _literal(cell.parent_bin.upper, column)
+            if lower <= value < upper or (upper == last_edge and value == upper):
+                return cell
+    return None
+
+
+def _apply_conditioned_child(
+    table: TableProfile,
+    columns: dict[str, list[Any]],
+    relationship: Relationship,
+    positions: list[int],
+    indexes: np.ndarray,
+    parent_cells: list[ConditioningCell | None] | None,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+) -> None:
+    """Apply child conditioning while preserving enumerations; range/comparison constraints remain audit-only."""
+    conditioning = relationship.conditioning
+    if conditioning is None or conditioning.child_column is None:
+        return
+    child_name = conditioning.child_column
+    child_column = next(column for column in table.columns if column.name == child_name)
+    enumeration_values = [
+        {_literal(item, child_column) for item in constraint.values}
+        for constraint in table.check_constraints or []
+        if isinstance(constraint, EnumerationConstraint) and constraint.column == child_name
+    ]
+    applied = False
+    assert parent_cells is not None
+    for cell in relationship.conditioning.cells:
+        if not cell.child_values:
+            continue
+        eligible = [
+            position
+            for position, parent_index in zip(positions, indexes, strict=True)
+            if parent_cells[parent_index] is cell and columns[child_name][position] is not None
+        ]
+        if not eligible:
+            continue
+        values = [
+            value
+            for value in cell.child_values
+            if all(_literal(value.value, child_column) in allowed for allowed in enumeration_values)
+        ]
+        if not values:
+            continue
+        weights = np.asarray([value.count for value in values], dtype=float)
+        counts = rng.multinomial(len(eligible), _probabilities(weights))
+        draws = np.repeat(np.asarray([value.value for value in values], dtype=object), counts)
+        rng.shuffle(draws)
+        for position, value in zip(eligible, draws.tolist(), strict=True):
+            columns[child_name][position] = value
+        applied = True
+    if applied:
+        report.add(f"{table.name}.{child_name}", "used", "relationship.conditioning.child_values")
+
+
+def _conditioned_fanout_indexes(
+    count: int,
+    cells: list[ConditioningCell | None],
+    relationship: Relationship,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, bool, bool]:
+    if not cells:
+        return np.zeros(count, dtype=int), False, False
+    fallback = relationship.fan_out
+    default = count / len(cells)
+    weights = np.asarray(
+        [
+            (
+                _draw_conditioned_fanout(cell.fan_out, rng)
+                if cell is not None
+                else (_fallback_fanout_weight(fallback, rng) if fallback is not None else default)
+            )
+            for cell in cells
+        ],
+        dtype=float,
+    )
+    indexes = rng.choice(len(cells), count, p=_probabilities(weights))
+    return (
+        indexes,
+        any(cell is not None for cell in cells),
+        fallback is not None and any(cell is None for cell in cells),
+    )
+
+
+def _probabilities(weights: np.ndarray) -> np.ndarray:
+    total = float(weights.sum())
+    return np.asarray(weights / total, dtype=float) if total else np.full(len(weights), 1 / len(weights), dtype=float)
+
+
+def _draw_fanout(stats: FanOutStats, rng: np.random.Generator) -> float:
+    if stats.quantiles:
+        quantiles = sorted(stats.quantiles, key=lambda item: item.q)
+        return float(np.interp(rng.random(), [item.q for item in quantiles], [int(item.value) for item in quantiles]))
+    if stats.stddev is not None:
+        return float(rng.normal(stats.mean, stats.stddev))
+    return float(stats.mean)
+
+
+def _draw_conditioned_fanout(stats: ConditionedFanOutStats, rng: np.random.Generator) -> float:
+    value = rng.normal(stats.mean, stats.stddev) if stats.stddev is not None else stats.mean
+    return max(0.0, float(value))
+
+
+def _fallback_fanout_weight(stats: FanOutStats, rng: np.random.Generator) -> float:
+    return max(0.0, _draw_fanout(stats, rng))
+
+
+def _adjust_variable_counts(
+    counts: np.ndarray,
+    target: int,
+    minimums: np.ndarray,
+    maximums: np.ndarray,
+    rng: np.random.Generator,
+) -> None:
+    delta = target - int(counts.sum())
+    direction = 1 if delta > 0 else -1
+    while delta:
+        candidates = np.flatnonzero(counts < maximums if direction > 0 else counts > minimums)
+        rng.shuffle(candidates)
+        for index in candidates:
+            if not delta:
+                break
+            counts[index] += direction
+            delta -= direction
 
 
 def _exclude_parent_keys(

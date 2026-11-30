@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any
@@ -129,6 +130,178 @@ def test_invalid_relationship_is_rejected(minimal_profile: dict[str, Any], rel: 
     minimal_profile["relationships"] = [rel]
     with pytest.raises(ValidationError):
         load_profile(minimal_profile)
+
+
+def test_relationship_conditioning_is_k_safe_and_references_published_values(
+    minimal_profile: dict[str, Any],
+) -> None:
+    minimal_profile["spec_version"] = "0.4.0"
+    minimal_profile["privacy"] = {"min_value_count": 2}
+    minimal_profile["tables"] = [
+        {
+            "name": "parent",
+            "row_count": 4,
+            "columns": [
+                column(name="id"),
+                column(
+                    name="segment", logical_type="string", string={"top_values": [{"value": "A", "frequency": 1.0}]}
+                ),
+            ],
+        },
+        {
+            "name": "child",
+            "row_count": 6,
+            "columns": [
+                column(name="parent_id"),
+                column(name="kind", logical_type="string", string={"top_values": [{"value": "x", "frequency": 1.0}]}),
+            ],
+        },
+    ]
+    conditioning = {
+        "parent_column": "segment",
+        "child_column": "kind",
+        "cells": [
+            {
+                "parent_value": "A",
+                "parent_count": 4,
+                "fan_out": {"mean": 1.5, "stddev": 0.5, "contributing_parents": 4},
+                "child_values": [{"value": "x", "count": 6, "parent_count": 4}],
+            }
+        ],
+    }
+    minimal_profile["relationships"] = [
+        {
+            "child_table": "child",
+            "child_columns": ["parent_id"],
+            "parent_table": "parent",
+            "parent_columns": ["id"],
+            "coverage": 1,
+            "conditioning": conditioning,
+        }
+    ]
+
+    parsed = load_profile(minimal_profile, strict=True)
+    assert parsed.relationships is not None and parsed.relationships[0].conditioning is not None
+
+    mean_only = deepcopy(minimal_profile)
+    fan_out = mean_only["relationships"][0]["conditioning"]["cells"][0]["fan_out"]
+    fan_out.pop("contributing_parents")
+    fan_out.pop("stddev")
+    load_profile(mean_only, strict=True)
+
+    for field, value in (("parent_count", 1), ("parent_value", "unpublished")):
+        invalid = deepcopy(minimal_profile)
+        invalid["relationships"][0]["conditioning"]["cells"][0][field] = value
+        with pytest.raises(ValidationError):
+            load_profile(invalid, strict=True)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        ("child_count", 1),
+        ("child_parent_count", 1),
+        ("child_value", "unpublished"),
+        ("fan_out_extreme", 0),
+        ("stddev_without_fan_out_contributors", None),
+        ("fan_out_contributors", 1),
+        ("too_many_contributors", 5),
+        ("duplicate_cell", None),
+        ("parent_count_total", 5),
+        ("unknown_parent_column", "missing"),
+        ("unknown_child_column", "missing"),
+    ],
+)
+def test_invalid_relationship_conditioning_is_rejected(
+    minimal_profile: dict[str, Any], edit: tuple[str, object]
+) -> None:
+    test_relationship_conditioning_is_k_safe_and_references_published_values(minimal_profile)
+    cell = minimal_profile["relationships"][0]["conditioning"]["cells"][0]
+    name, value = edit
+    if name == "child_count":
+        cell["child_values"][0]["count"] = value
+    elif name == "child_parent_count":
+        cell["child_values"][0]["parent_count"] = value
+    elif name == "child_value":
+        cell["child_values"][0]["value"] = value
+    elif name == "fan_out_extreme":
+        cell["fan_out"]["min"] = value
+    elif name == "stddev_without_fan_out_contributors":
+        cell["fan_out"].pop("contributing_parents")
+    elif name in {"fan_out_contributors", "too_many_contributors"}:
+        cell["fan_out"]["contributing_parents"] = value
+    elif name == "duplicate_cell":
+        minimal_profile["relationships"][0]["conditioning"]["cells"].append(deepcopy(cell))
+    elif name == "parent_count_total":
+        cell["parent_count"] = value
+    elif name == "unknown_parent_column":
+        minimal_profile["relationships"][0]["conditioning"]["parent_column"] = value
+    else:
+        minimal_profile["relationships"][0]["conditioning"]["child_column"] = value
+    with pytest.raises(ValidationError):
+        load_profile(minimal_profile, strict=True)
+
+
+def test_conditioning_rejects_bad_bin_and_unpublished_child_contexts(minimal_profile: dict[str, Any]) -> None:
+    test_relationship_conditioning_is_k_safe_and_references_published_values(minimal_profile)
+    relationship_data = minimal_profile["relationships"][0]
+    relationship_data["conditioning"]["cells"][0] = {
+        "parent_bin": {"lower": "0", "upper": "1"},
+        "parent_count": 4,
+        "fan_out": {"mean": 1.5, "contributing_parents": 4},
+    }
+    with pytest.raises(ValidationError):
+        load_profile(minimal_profile, strict=True)
+
+    for sensitivity in ("free_text", "direct_identifier", "secret"):
+        invalid = deepcopy(minimal_profile)
+        cell = invalid["relationships"][0]["conditioning"]["cells"][0]
+        cell.clear()
+        cell.update(
+            {
+                "parent_value": "A",
+                "parent_count": 4,
+                "fan_out": {"mean": 1.5, "contributing_parents": 4},
+                "child_values": [{"value": "x", "count": 6, "parent_count": 4}],
+            }
+        )
+        invalid["tables"][1]["columns"][1]["semantic"] = {
+            "pii_class": "other",
+            "sensitivity": sensitivity,
+            "confidence": 1,
+        }
+        with pytest.raises(ValidationError):
+            load_profile(invalid, strict=True)
+
+    suppressed = deepcopy(minimal_profile)
+    suppressed["privacy"]["enumerations"] = "suppressed"
+    with pytest.raises(ValidationError):
+        load_profile(suppressed, strict=True)
+
+
+def test_conditioning_accepts_published_histogram_bins(minimal_profile: dict[str, Any]) -> None:
+    test_relationship_conditioning_is_k_safe_and_references_published_values(minimal_profile)
+    minimal_profile["tables"][0]["columns"].append(
+        column(name="tier", numeric={"histogram": {"edges": ["1", "2", "3"], "counts": [2, 2]}})
+    )
+    conditioning = minimal_profile["relationships"][0]["conditioning"]
+    conditioning["parent_column"] = "tier"
+    conditioning["child_column"] = None
+    conditioning["cells"] = [
+        {"parent_bin": {"lower": "1", "upper": "2"}, "parent_count": 2, "fan_out": {"mean": 1.0}},
+        {"parent_bin": {"lower": "2", "upper": "3"}, "parent_count": 2, "fan_out": {"mean": 2.0}},
+    ]
+    assert load_profile(minimal_profile, strict=True).relationships is not None
+
+    conditioning["cells"][1]["parent_bin"] = {"lower": "1", "upper": "3"}
+    with pytest.raises(ValidationError):
+        load_profile(minimal_profile, strict=True)
+
+
+def test_old_profile_versions_still_load(minimal_profile: dict[str, Any]) -> None:
+    for version in ("0.2.0", "0.3.0"):
+        minimal_profile["spec_version"] = version
+        assert load_profile(minimal_profile, strict=True).spec_version == version
 
 
 def test_duplicate_table_names_are_rejected(minimal_profile: dict[str, Any]) -> None:
