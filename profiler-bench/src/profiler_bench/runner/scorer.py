@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import os
 import time
 from collections.abc import Callable
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, runtime_checkable
 
 from profiler_bench.catalog import REAL_DATASETS
+from profiler_bench.runner.locking import directory_lock
 from profiler_bench.runner.phase_timing import ACTIVE_TIMINGS
 
 
@@ -378,7 +378,7 @@ class _RealScorer:
 
 
 def read_or_compute_ceiling(path: Path, compute: Callable[[], ReconstructionScore]) -> ReconstructionScore:
-    """Loads a ceiling JSON under an fcntl lock, computing once on miss/corruption.
+    """Loads a ceiling JSON under a Volume-safe lock, computing once on miss/corruption.
 
     Readers tolerate a missing or partial file by recomputing under the exclusive lock.
     Writes use a temp file + ``os.replace`` so observers never see truncated JSON.
@@ -387,19 +387,15 @@ def read_or_compute_ceiling(path: Path, compute: Callable[[], ReconstructionScor
 
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(path.name + ".lock")
-    with lock_path.open("a+", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        try:
-            loaded = _try_load_ceiling(path)
-            if loaded is not None:
-                return loaded
-            result = compute()
-            if not isinstance(result, ReconstructionScore):
-                raise TypeError("ceiling compute must return ReconstructionScore")
-            _atomic_write_text(path, result.model_dump_json(indent=2) + "\n")
-            return result
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    with directory_lock(lock_path):
+        loaded = _try_load_ceiling(path)
+        if loaded is not None:
+            return loaded
+        result = compute()
+        if not isinstance(result, ReconstructionScore):
+            raise TypeError("ceiling compute must return ReconstructionScore")
+        _atomic_write_text(path, result.model_dump_json(indent=2) + "\n")
+        return result
 
 
 def _try_load_ceiling(path: Path) -> ReconstructionScore | None:

@@ -51,8 +51,6 @@ resources:
               task_key: fidelity_cell
               existing_cluster_id: ${resources.clusters.profiler_cluster.id}
               timeout_seconds: 3600
-              libraries:
-                - whl: ${var.harness_wheel}
               spark_python_task:
                 python_file: ../src/profiler_bench/databricks/task.py
                 parameters:
@@ -66,14 +64,10 @@ resources:
                   - --suite={{job.parameters.suite}}
                   - --tier={{job.parameters.tier}}
                   - --selected-seeds={{job.parameters.seeds}}
-                  - --warehouse-id=${var.warehouse_id}
         - task_key: baseline_speed
           depends_on: [{task_key: fidelity}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
-          libraries:
-            - whl: ${var.harness_wheel}
-            - whl: ${var.baseline_profiler_wheel}
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/task.py
             parameters:
@@ -91,9 +85,6 @@ resources:
           depends_on: [{task_key: baseline_speed}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
-          libraries:
-            - whl: ${var.harness_wheel}
-            - whl: ${var.candidate_profiler_wheel}
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/task.py
             parameters:
@@ -111,9 +102,6 @@ resources:
           depends_on: [{task_key: candidate_speed}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
-          libraries:
-            - whl: ${var.harness_wheel}
-            - whl: ${var.candidate_profiler_wheel}
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/task.py
             parameters:
@@ -136,9 +124,6 @@ resources:
         - task_key: pytest_profiler
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
-          libraries: &test_libraries
-            - whl: ${var.candidate_profiler_wheel}
-            - whl: ${var.harness_wheel}
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
@@ -150,7 +135,6 @@ resources:
         - task_key: pytest_bench
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
-          libraries: *test_libraries
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
@@ -163,7 +147,6 @@ resources:
           depends_on: [{task_key: pytest_bench}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
-          libraries: *test_libraries
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
@@ -177,7 +160,6 @@ resources:
           depends_on: [{task_key: pytest_bench_runner_fast_unit}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
-          libraries: *test_libraries
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
@@ -191,7 +173,6 @@ resources:
           depends_on: [{task_key: pytest_bench_runner_fast_experiment_a}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
-          libraries: *test_libraries
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
@@ -205,7 +186,6 @@ resources:
           depends_on: [{task_key: pytest_bench_runner_fast_experiment_b}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
-          libraries: *test_libraries
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:
@@ -219,7 +199,6 @@ resources:
           depends_on: [{task_key: pytest_bench_runner_rest}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
-          libraries: *test_libraries
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
             parameters:

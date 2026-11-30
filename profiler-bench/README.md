@@ -457,9 +457,8 @@ time, not as executor CPU, which the task process cannot attribute directly.
 The tier-`s` graph declares 100 fidelity iterations (2 builds × 10 datasets × 5 seeds). Iterations for the same
 build and dataset share a Volume-backed profile guarded by an exclusive lock: the first seed generates or loads the
 dataset, profiles it, and atomically writes `shared/<build>/<dataset>/profile.json`; peers wait and then reuse it.
-Real datasets are exported through the active Spark session first. If that representation does not match the
-catalog's pinned hashes, the first seed uses the bundle's `warehouse_id` to reproduce the canonical export before
-creating the shared split; waiting seeds still reuse that single result.
+Real datasets are read directly from their workspace tables through the active Spark session. The first seed
+validates the canonical hashes and creates one run-scoped split shared by both builds; waiting seeds reuse it.
 Ceilings use the same pattern through the existing locked, atomic ceiling cache. Cache hits and lock-wait time are
 recorded in each sample, so concurrency does not silently duplicate shared work.
 
