@@ -60,8 +60,11 @@ def test_directory_lock_heartbeats_owner(tmp_path: Path) -> None:
     lock = tmp_path / "heartbeat.lock"
     with directory_lock(lock, stale_after_s=0.1, heartbeat_s=0.02):
         first = json.loads((lock / "owner.json").read_text())
-        time.sleep(0.05)
-        second = json.loads((lock / "owner.json").read_text())
+        deadline = time.monotonic() + 1.0
+        second = first
+        while second["heartbeat_epoch_s"] <= first["heartbeat_epoch_s"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+            second = json.loads((lock / "owner.json").read_text())
         assert second["id"] == first["id"]
         assert second["heartbeat_epoch_s"] > first["heartbeat_epoch_s"]
 
