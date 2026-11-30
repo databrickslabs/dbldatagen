@@ -53,6 +53,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--seeds", required=True)
     evaluate = sub.add_parser("evaluate")
     evaluate.add_argument("--experiment-id", required=True)
+    evaluate.add_argument("--profiler-wheel", required=True)
     evaluate.add_argument("--harness-wheel", required=True)
     return parser
 
@@ -289,10 +290,7 @@ def _evaluate(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    wheels = [args.harness_wheel]
-    if args.command == "run-build":
-        wheels.append(args.profiler_wheel)
-    _install_wheels(*wheels)
+    _install_wheels(args.profiler_wheel, args.harness_wheel)
     spark = _spark()
     _clear_session(spark)
     try:

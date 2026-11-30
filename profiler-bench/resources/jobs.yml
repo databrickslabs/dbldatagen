@@ -84,6 +84,7 @@ resources:
             parameters:
               - evaluate
               - --experiment-id={{job.parameters.experiment_id}}
+              - --profiler-wheel={{job.parameters.candidate_profiler_wheel}}
               - --harness-wheel={{job.parameters.harness_wheel}}
 
     tests:
