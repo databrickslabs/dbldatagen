@@ -78,6 +78,7 @@ resources:
           timeout_seconds: 3600
           libraries:
             - whl: ${var.harness_wheel}
+            - whl: ${var.candidate_profiler_wheel}
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/task.py
             parameters:
