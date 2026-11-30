@@ -431,8 +431,8 @@ spot with fallback, 128 shuffle partitions, and 30-minute auto-termination. `wor
 and defaults to **2** (the autoscale minimum and maximum are both pinned to it). `driver_node_type` defaults to
 `Standard_E32ds_v5`.
 
-The `benchmark` job permits only one concurrent run. Accuracy fidelity fans out over build × dataset cells with at
-at most 32 `(build, dataset, seed)` cells active on the shared cluster; baseline and candidate cells may overlap. After fidelity finishes,
+The `benchmark` job permits only one concurrent run. Accuracy fidelity fans out with at most 32
+`(build, dataset, seed)` cells active on the shared cluster; baseline and candidate cells may overlap. After fidelity finishes,
 baseline and candidate speed tasks run sequentially and alone, followed by evaluation.
 Each task installs wheels in its task-scoped environment, preventing build collisions or cross-run leakage. Each
 cell installs its own profiler wheel plus the immutable harness wheel, clears cached tables and temporary views at
@@ -457,6 +457,9 @@ time, not as executor CPU, which the task process cannot attribute directly.
 The tier-`s` graph declares 100 fidelity iterations (2 builds × 10 datasets × 5 seeds). Iterations for the same
 build and dataset share a Volume-backed profile guarded by an exclusive lock: the first seed generates or loads the
 dataset, profiles it, and atomically writes `shared/<build>/<dataset>/profile.json`; peers wait and then reuse it.
+Real datasets are exported through the active Spark session first. If that representation does not match the
+catalog's pinned hashes, the first seed uses the bundle's `warehouse_id` to reproduce the canonical export before
+creating the shared split; waiting seeds still reuse that single result.
 Ceilings use the same pattern through the existing locked, atomic ceiling cache. Cache hits and lock-wait time are
 recorded in each sample, so concurrency does not silently duplicate shared work.
 

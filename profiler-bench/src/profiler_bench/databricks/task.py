@@ -62,6 +62,7 @@ def _parser() -> argparse.ArgumentParser:
     fidelity.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
     fidelity.add_argument("--tier", required=True)
     fidelity.add_argument("--selected-seeds", required=True)
+    fidelity.add_argument("--warehouse-id", default="")
     evaluate = sub.add_parser("evaluate")
     evaluate.add_argument("--experiment-id", required=True)
     evaluate.add_argument("--profiler-wheel", required=True)
@@ -323,6 +324,8 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
     if args.role not in {"baseline", "candidate"}:
         raise ValueError(f"unknown fidelity role: {args.role}")
     spark = _spark()
+    if args.warehouse_id:
+        os.environ["PROFILER_BENCH_DATABRICKS_WAREHOUSE_ID"] = args.warehouse_id
     policy = load_policy(DEFAULT_POLICY)
     policy.pop("spark", None)
     policy["fidelity_tier"] = args.tier

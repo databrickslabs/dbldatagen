@@ -66,6 +66,7 @@ resources:
                   - --suite={{job.parameters.suite}}
                   - --tier={{job.parameters.tier}}
                   - --selected-seeds={{job.parameters.seeds}}
+                  - --warehouse-id=${var.warehouse_id}
         - task_key: baseline_speed
           depends_on: [{task_key: fidelity}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
