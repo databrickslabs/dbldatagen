@@ -67,7 +67,7 @@ resources:
         - task_key: baseline_speed
           depends_on: [{task_key: fidelity}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
-          timeout_seconds: 3600
+          timeout_seconds: 7200
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/task.py
             parameters:
@@ -84,7 +84,7 @@ resources:
         - task_key: candidate_speed
           depends_on: [{task_key: baseline_speed}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
-          timeout_seconds: 3600
+          timeout_seconds: 7200
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/task.py
             parameters:
