@@ -18,7 +18,7 @@ import os
 import re
 import zlib
 from collections.abc import Mapping, Sequence
-from functools import reduce
+from functools import partial, reduce
 from typing import Any, Literal
 
 import numpy as np
@@ -66,6 +66,7 @@ from profiler_bench.fidelity.scores import (
     weighted,
 )
 from profiler_bench.fidelity.truth import load_instance, manifest_of
+from profiler_bench.runner.phase_timing import timed
 
 
 MARGINAL_METRICS = frozenset(
@@ -110,7 +111,11 @@ def score_reconstruction(
         config_hash=config.hash(),
         tables=tables,
         joins=[
-            _join_discriminator(fk, manifest, real, synth, seed, config)
+            timed(
+                f"cross_table_discriminator:{_fk_label(fk)}",
+                "mixed_spark_driver_sklearn",
+                partial(_join_discriminator, fk, manifest, real, synth, seed, config),
+            )
             for fk in manifest.foreign_keys
             if fk.child_table in real and fk.parent_table in real
         ],
@@ -159,7 +164,7 @@ def _score_table(
     config: MetricsConfig,
 ) -> TableReconstruction:
     real_df = real[truth.name]
-    real_rows, real_columns = _column_stats(real_df)
+    real_rows, real_columns = timed("table_statistics", "spark", lambda: _column_stats(real_df))
     if truth.name not in synth:
         groups = dict.fromkeys(config.reconstruction_weights, 0.0)
         return TableReconstruction(
@@ -180,29 +185,37 @@ def _score_table(
     # Stats/constraints need matching columns only; collect hashes full synth rows first so a partial schema
     # match does not collapse the sample to distinct values of the surviving columns.
     synth_df = synth_full.select(*(quoted(n) for n in good))
-    synth_rows, synth_columns = _column_stats(synth_df)
+    synth_rows, synth_columns = timed("table_statistics", "spark", lambda: _column_stats(synth_df))
     cap = config.sampling.max_rows
-    real_leaves, real_frames = collect(real_df, truth, real_rows, cap, seed)
-    _, synth_frames = collect(synth_full, truth, synth_rows, cap, seed)
+    real_leaves, real_frames = timed(
+        "bounded_frame_collect", "mixed_spark_driver", lambda: collect(real_df, truth, real_rows, cap, seed)
+    )
+    _, synth_frames = timed(
+        "bounded_frame_collect", "mixed_spark_driver", lambda: collect(synth_full, truth, synth_rows, cap, seed)
+    )
     kinds = {
         leaf.path: leaf_kind(leaf, real_frames[leaf.frame][leaf.path], config.marginal.categorical_max_distinct)
         for leaf in real_leaves
     }
-    columns = [
-        _score_leaf(
-            leaf,
-            kinds[leaf.path],
-            real_frames,
-            synth_frames,
-            real_columns,
-            synth_columns,
-            real_rows,
-            synth_rows,
-            config.marginal.top_values,
-        )
-        for leaf in real_leaves
-        if leaf.root in good
-    ]
+    columns = timed(
+        "marginal_scoring",
+        "driver_python",
+        lambda: [
+            _score_leaf(
+                leaf,
+                kinds[leaf.path],
+                real_frames,
+                synth_frames,
+                real_columns,
+                synth_columns,
+                real_rows,
+                synth_rows,
+                config.marginal.top_values,
+            )
+            for leaf in real_leaves
+            if leaf.root in good
+        ],
+    )
     columns += [
         ColumnScore(path=n, kind="missing", metrics={"missing": 0.0, "null_fraction": 0.0, "distinct": 0.0})
         for n in real_types
@@ -210,21 +223,33 @@ def _score_table(
     ]
     row_frame_kinds = {leaf.path: kinds[leaf.path] for leaf in real_leaves if leaf.frame == ROW_FRAME}
     row_frame_kinds |= _derive(real_leaves, kinds, real_frames[ROW_FRAME], synth_frames[ROW_FRAME], config)
-    pairs = _pairs(truth, row_frame_kinds, real_frames[ROW_FRAME], synth_frames[ROW_FRAME], seed, config)
-    checks = _checks(truth, synth_df, set(good))
-    keys = _keys(truth, synth_df, set(good))
-    fks = [_foreign_key(fk, real, synth) for fk in foreign_keys if fk.child_table == truth.name]
+    pairs = timed(
+        "dependence_scoring",
+        "driver_python",
+        lambda: _pairs(truth, row_frame_kinds, real_frames[ROW_FRAME], synth_frames[ROW_FRAME], seed, config),
+    )
+    checks = timed("constraint_scoring", "spark", lambda: _checks(truth, synth_df, set(good)))
+    keys = timed("key_scoring", "spark", lambda: _keys(truth, synth_df, set(good)))
+    fks = timed(
+        "foreign_key_scoring",
+        "spark",
+        lambda: [_foreign_key(fk, real, synth) for fk in foreign_keys if fk.child_table == truth.name],
+    )
     usable = {p: k for p, k in row_frame_kinds.items() if p in synth_frames[ROW_FRAME].columns}
-    discriminator = _discriminator(
-        real_frames[ROW_FRAME],
-        synth_frames[ROW_FRAME],
-        usable,
-        {leaf.path: leaf.root for leaf in real_leaves},
-        declared_identifiers(truth, foreign_keys),
-        real_df.schema,
-        _split_columns(truth, foreign_keys, real_frames[ROW_FRAME]),
-        seed,
-        config,
+    discriminator = timed(
+        "discriminator",
+        "driver_sklearn",
+        lambda: _discriminator(
+            real_frames[ROW_FRAME],
+            synth_frames[ROW_FRAME],
+            usable,
+            {leaf.path: leaf.root for leaf in real_leaves},
+            declared_identifiers(truth, foreign_keys),
+            real_df.schema,
+            _split_columns(truth, foreign_keys, real_frames[ROW_FRAME]),
+            seed,
+            config,
+        ),
     )
     marginal = [mean([v for k, v in c.metrics.items() if k in MARGINAL_METRICS]) for c in columns]
     groups, weights, score = weighted(

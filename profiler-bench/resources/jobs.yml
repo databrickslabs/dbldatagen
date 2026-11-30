@@ -4,7 +4,7 @@ resources:
       cluster_name: dbldatagen-profiler-${bundle.target}
       spark_version: 18.x-scala2.13
       node_type_id: Standard_E16ds_v5
-      driver_node_type_id: Standard_E16ds_v5
+      driver_node_type_id: ${var.driver_node_type}
       data_security_mode: SINGLE_USER
       autoscale:
         min_workers: ${var.worker_count}
@@ -33,7 +33,53 @@ resources:
         - {name: tier, default: xs}
         - {name: seeds, default: "0"}
       tasks:
-        - task_key: baseline
+        - task_key: fidelity
+          for_each_task:
+            inputs: >-
+              [{"role":"baseline","dataset":"edge","seed":0},{"role":"baseline","dataset":"edge","seed":1},{"role":"baseline","dataset":"edge","seed":2},{"role":"baseline","dataset":"edge","seed":3},{"role":"baseline","dataset":"edge","seed":4},
+              {"role":"candidate","dataset":"edge","seed":0},{"role":"candidate","dataset":"edge","seed":1},{"role":"candidate","dataset":"edge","seed":2},{"role":"candidate","dataset":"edge","seed":3},{"role":"candidate","dataset":"edge","seed":4},
+              {"role":"baseline","dataset":"nested","seed":0},{"role":"baseline","dataset":"nested","seed":1},{"role":"baseline","dataset":"nested","seed":2},{"role":"baseline","dataset":"nested","seed":3},{"role":"baseline","dataset":"nested","seed":4},
+              {"role":"candidate","dataset":"nested","seed":0},{"role":"candidate","dataset":"nested","seed":1},{"role":"candidate","dataset":"nested","seed":2},{"role":"candidate","dataset":"nested","seed":3},{"role":"candidate","dataset":"nested","seed":4},
+              {"role":"baseline","dataset":"numeric","seed":0},{"role":"baseline","dataset":"numeric","seed":1},{"role":"baseline","dataset":"numeric","seed":2},{"role":"baseline","dataset":"numeric","seed":3},{"role":"baseline","dataset":"numeric","seed":4},
+              {"role":"candidate","dataset":"numeric","seed":0},{"role":"candidate","dataset":"numeric","seed":1},{"role":"candidate","dataset":"numeric","seed":2},{"role":"candidate","dataset":"numeric","seed":3},{"role":"candidate","dataset":"numeric","seed":4},
+              {"role":"baseline","dataset":"retail","seed":0},{"role":"baseline","dataset":"retail","seed":1},{"role":"baseline","dataset":"retail","seed":2},{"role":"baseline","dataset":"retail","seed":3},{"role":"baseline","dataset":"retail","seed":4},
+              {"role":"candidate","dataset":"retail","seed":0},{"role":"candidate","dataset":"retail","seed":1},{"role":"candidate","dataset":"retail","seed":2},{"role":"candidate","dataset":"retail","seed":3},{"role":"candidate","dataset":"retail","seed":4},
+              {"role":"baseline","dataset":"strings","seed":0},{"role":"baseline","dataset":"strings","seed":1},{"role":"baseline","dataset":"strings","seed":2},{"role":"baseline","dataset":"strings","seed":3},{"role":"baseline","dataset":"strings","seed":4},
+              {"role":"candidate","dataset":"strings","seed":0},{"role":"candidate","dataset":"strings","seed":1},{"role":"candidate","dataset":"strings","seed":2},{"role":"candidate","dataset":"strings","seed":3},{"role":"candidate","dataset":"strings","seed":4},
+              {"role":"baseline","dataset":"temporal","seed":0},{"role":"baseline","dataset":"temporal","seed":1},{"role":"baseline","dataset":"temporal","seed":2},{"role":"baseline","dataset":"temporal","seed":3},{"role":"baseline","dataset":"temporal","seed":4},
+              {"role":"candidate","dataset":"temporal","seed":0},{"role":"candidate","dataset":"temporal","seed":1},{"role":"candidate","dataset":"temporal","seed":2},{"role":"candidate","dataset":"temporal","seed":3},{"role":"candidate","dataset":"temporal","seed":4},
+              {"role":"baseline","dataset":"nyctaxi_trips","seed":0},{"role":"baseline","dataset":"nyctaxi_trips","seed":1},{"role":"baseline","dataset":"nyctaxi_trips","seed":2},{"role":"baseline","dataset":"nyctaxi_trips","seed":3},{"role":"baseline","dataset":"nyctaxi_trips","seed":4},
+              {"role":"candidate","dataset":"nyctaxi_trips","seed":0},{"role":"candidate","dataset":"nyctaxi_trips","seed":1},{"role":"candidate","dataset":"nyctaxi_trips","seed":2},{"role":"candidate","dataset":"nyctaxi_trips","seed":3},{"role":"candidate","dataset":"nyctaxi_trips","seed":4},
+              {"role":"baseline","dataset":"simulated_retail","seed":0},{"role":"baseline","dataset":"simulated_retail","seed":1},{"role":"baseline","dataset":"simulated_retail","seed":2},{"role":"baseline","dataset":"simulated_retail","seed":3},{"role":"baseline","dataset":"simulated_retail","seed":4},
+              {"role":"candidate","dataset":"simulated_retail","seed":0},{"role":"candidate","dataset":"simulated_retail","seed":1},{"role":"candidate","dataset":"simulated_retail","seed":2},{"role":"candidate","dataset":"simulated_retail","seed":3},{"role":"candidate","dataset":"simulated_retail","seed":4},
+              {"role":"baseline","dataset":"tpcds_sf1","seed":0},{"role":"baseline","dataset":"tpcds_sf1","seed":1},{"role":"baseline","dataset":"tpcds_sf1","seed":2},{"role":"baseline","dataset":"tpcds_sf1","seed":3},{"role":"baseline","dataset":"tpcds_sf1","seed":4},
+              {"role":"candidate","dataset":"tpcds_sf1","seed":0},{"role":"candidate","dataset":"tpcds_sf1","seed":1},{"role":"candidate","dataset":"tpcds_sf1","seed":2},{"role":"candidate","dataset":"tpcds_sf1","seed":3},{"role":"candidate","dataset":"tpcds_sf1","seed":4},
+              {"role":"baseline","dataset":"wanderbricks","seed":0},{"role":"baseline","dataset":"wanderbricks","seed":1},{"role":"baseline","dataset":"wanderbricks","seed":2},{"role":"baseline","dataset":"wanderbricks","seed":3},{"role":"baseline","dataset":"wanderbricks","seed":4},
+              {"role":"candidate","dataset":"wanderbricks","seed":0},{"role":"candidate","dataset":"wanderbricks","seed":1},{"role":"candidate","dataset":"wanderbricks","seed":2},{"role":"candidate","dataset":"wanderbricks","seed":3},{"role":"candidate","dataset":"wanderbricks","seed":4}]
+            concurrency: 32
+            task:
+              task_key: fidelity_cell
+              existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+              timeout_seconds: 3600
+              libraries:
+                - whl: ${var.harness_wheel}
+              spark_python_task:
+                python_file: ../src/profiler_bench/databricks/task.py
+                parameters:
+                  - run-fidelity-cell
+                  - --role={{input.role}}
+                  - --experiment-id={{job.parameters.experiment_id}}
+                  - --baseline-profiler-wheel={{job.parameters.baseline_profiler_wheel}}
+                  - --candidate-profiler-wheel={{job.parameters.candidate_profiler_wheel}}
+                  - --harness-wheel={{job.parameters.harness_wheel}}
+                  - --dataset={{input.dataset}}
+                  - --selected-datasets={{job.parameters.datasets}}
+                  - --suite={{job.parameters.suite}}
+                  - --tier={{job.parameters.tier}}
+                  - --seed={{input.seed}}
+                  - --selected-seeds={{job.parameters.seeds}}
+        - task_key: baseline_speed
+          depends_on: [{task_key: fidelity}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
           libraries:
@@ -51,9 +97,9 @@ resources:
               - --datasets={{job.parameters.datasets}}
               - --suite={{job.parameters.suite}}
               - --tier={{job.parameters.tier}}
-              - --seeds={{job.parameters.seeds}}
-        - task_key: candidate
-          depends_on: [{task_key: baseline}]
+              - --seeds=
+        - task_key: candidate_speed
+          depends_on: [{task_key: baseline_speed}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
           libraries:
@@ -71,9 +117,9 @@ resources:
               - --datasets={{job.parameters.datasets}}
               - --suite={{job.parameters.suite}}
               - --tier={{job.parameters.tier}}
-              - --seeds={{job.parameters.seeds}}
+              - --seeds=
         - task_key: evaluate
-          depends_on: [{task_key: candidate}]
+          depends_on: [{task_key: candidate_speed}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
           timeout_seconds: 3600
           libraries:

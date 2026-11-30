@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import gc
 import hashlib
 import json
@@ -51,6 +52,18 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
     run.add_argument("--tier", required=True)
     run.add_argument("--seeds", required=True)
+    fidelity = sub.add_parser("run-fidelity-cell")
+    fidelity.add_argument("--role", choices=("baseline", "candidate"), required=True)
+    fidelity.add_argument("--experiment-id", required=True)
+    fidelity.add_argument("--baseline-profiler-wheel", required=True)
+    fidelity.add_argument("--candidate-profiler-wheel", required=True)
+    fidelity.add_argument("--harness-wheel", required=True)
+    fidelity.add_argument("--dataset", required=True)
+    fidelity.add_argument("--selected-datasets", default="")
+    fidelity.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
+    fidelity.add_argument("--tier", required=True)
+    fidelity.add_argument("--seed", type=int, required=True)
+    fidelity.add_argument("--selected-seeds", required=True)
     evaluate = sub.add_parser("evaluate")
     evaluate.add_argument("--experiment-id", required=True)
     evaluate.add_argument("--profiler-wheel", required=True)
@@ -96,15 +109,31 @@ def _profile(dataset: str, tier: str, dataset_seed: int, spark: Any, cache: Path
     from profiler_bench.catalog.real import load_part
     from profiler_bench.runner.identity import profile_content_hash
 
+    load_wall = time.perf_counter()
+    load_cpu = time.process_time()
     tables = (
         load_part(REAL_DATASETS[dataset], tier, "profiled", spark, cache)
         if dataset in REAL_DATASETS
         else load(dataset, tier, seed=dataset_seed, spark=spark, sample_seed=dataset_seed)
     )
+    load_timing = {
+        "phase": "data_generation_or_load",
+        "execution": "spark",
+        "wall_s": time.perf_counter() - load_wall,
+        "driver_cpu_s": time.process_time() - load_cpu,
+    }
+    warmup_wall = time.perf_counter()
+    warmup_cpu = time.process_time()
     for frame in tables.values():
         frame.count()
     print(f"phase=warmup dataset={dataset}", flush=True)
     profile_tables(tables)
+    warmup_timing = {
+        "phase": "profile_warmup",
+        "execution": "spark",
+        "wall_s": time.perf_counter() - warmup_wall,
+        "driver_cpu_s": time.process_time() - warmup_cpu,
+    }
     gc.collect()
     cpu_before = time.process_time()
     wall_before = time.perf_counter()
@@ -120,6 +149,11 @@ def _profile(dataset: str, tier: str, dataset_seed: int, spark: Any, cache: Path
         "wall_s": wall_s,
         "cpu_s": cpu_s,
         "peak_rss_bytes": peak,
+        "timings": [
+            load_timing,
+            warmup_timing,
+            {"phase": "profile", "execution": "spark", "wall_s": wall_s, "driver_cpu_s": cpu_s},
+        ],
     }
 
 
@@ -277,6 +311,109 @@ def _run_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_fidelity_cell(args: argparse.Namespace) -> int:
+    from profiler_bench.catalog import DATASETS, REAL_DATASETS
+    from profiler_bench.databricks.environment import fingerprint
+    from profiler_bench.databricks.io import atomic_json, experiment_root
+    from profiler_bench.runner.fidelity_run import score_one_seed
+    from profiler_bench.runner.identity import identify_harness
+    from profiler_bench.runner.policy import DEFAULT_POLICY, load_policy
+    from profiler_bench.runner.scorer import try_real_scorer
+
+    spark = _spark()
+    policy = load_policy(DEFAULT_POLICY)
+    policy.pop("spark", None)
+    policy["fidelity_tier"] = args.tier
+    seeds = [int(seed) for seed in args.selected_seeds.split(",") if seed]
+    policy["fidelity_seeds"] = len(seeds)
+    dataset = args.dataset
+    available = {
+        "synthetic": set(DATASETS),
+        "real": set(REAL_DATASETS),
+        "all": {*DATASETS, *REAL_DATASETS},
+    }[args.suite]
+    selected = {item for item in args.selected_datasets.split(",") if item}
+    if dataset not in available or (selected and dataset not in selected) or args.seed not in seeds:
+        print(f"phase=dataset-skip role={args.role} dataset={dataset} suite={args.suite}", flush=True)
+        return 0
+    root = experiment_root(args.experiment_id)
+    cache = root / "cache" / args.role
+    cache.mkdir(parents=True, exist_ok=True)
+    os.environ["PROFILER_BENCH_CACHE"] = str(cache)
+    harness = identify_harness(policy=policy)
+    scorer = try_real_scorer(
+        cache_dir=cache,
+        harness_hash=harness.harness_hash,
+        metrics_config_hash=harness.metrics_config_hash,
+        real_root=cache,
+    )
+    if scorer is None:
+        raise RuntimeError("real scorer is unavailable")
+    print(f"phase=dataset-start role={args.role} dataset={dataset} seed={args.seed}", flush=True)
+    shared = root / "shared" / args.role / dataset
+    profile_path = shared / "profile.json"
+    lock_path = shared / "profile.lock"
+    shared.mkdir(parents=True, exist_ok=True)
+    wait_wall = time.perf_counter()
+    wait_cpu = time.process_time()
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            wait_timing = {
+                "phase": "shared_profile_lock_wait",
+                "execution": "driver_io",
+                "wall_s": time.perf_counter() - wait_wall,
+                "driver_cpu_s": time.process_time() - wait_cpu,
+            }
+            if profile_path.is_file():
+                measured = {
+                    "profile": json.loads(profile_path.read_text()),
+                    "timings": [
+                        wait_timing,
+                        {
+                            "phase": "shared_profile_cache_hit",
+                            "execution": "driver_io",
+                            "wall_s": 0.0,
+                            "driver_cpu_s": 0.0,
+                        },
+                    ],
+                }
+            else:
+                if dataset in REAL_DATASETS:
+                    _stage_real(dataset, args.tier, spark, cache)
+                measured = _profile(dataset, args.tier, int(policy.get("dataset_seed", 0)), spark, cache)
+                atomic_json(profile_path, measured["profile"])
+                measured["timings"].insert(0, wait_timing)
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    record = score_one_seed(
+        role=args.role,
+        dataset=dataset,
+        tier=args.tier,
+        seed=args.seed,
+        profile=measured["profile"],
+        scorer=scorer,
+        dataset_seed=int(policy.get("dataset_seed", 0)),
+    )
+    record["environment"] = fingerprint(spark)
+    record["timings"] = [*measured["timings"], *record.get("timings", [])]
+    sample_path = root / "samples" / f"fidelity-{args.role}-{dataset}-{args.tier}-seed-{args.seed}.json"
+    write_wall = time.perf_counter()
+    write_cpu = time.process_time()
+    atomic_json(sample_path, record)
+    record["timings"].append(
+        {
+            "phase": "result_write",
+            "execution": "driver_io",
+            "wall_s": time.perf_counter() - write_wall,
+            "driver_cpu_s": time.process_time() - write_cpu,
+        }
+    )
+    atomic_json(sample_path, record)
+    print(f"phase=fidelity-done role={args.role} dataset={dataset} seed={args.seed} ok={record['ok']}", flush=True)
+    return 0
+
+
 def _evaluate(args: argparse.Namespace) -> int:
     from profiler_bench.databricks.io import experiment_root
     from profiler_bench.evaluate.evaluate import evaluate_experiment
@@ -290,11 +427,20 @@ def _evaluate(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    _install_wheels(args.profiler_wheel, args.harness_wheel)
+    profiler_wheel = (
+        args.profiler_wheel
+        if args.command != "run-fidelity-cell"
+        else (args.baseline_profiler_wheel if args.role == "baseline" else args.candidate_profiler_wheel)
+    )
+    _install_wheels(profiler_wheel, args.harness_wheel)
     spark = _spark()
     _clear_session(spark)
     try:
-        return _run_build(args) if args.command == "run-build" else _evaluate(args)
+        if args.command == "run-build":
+            return _run_build(args)
+        if args.command == "run-fidelity-cell":
+            return _run_fidelity_cell(args)
+        return _evaluate(args)
     finally:
         _clear_session(spark)
 
@@ -303,4 +449,3 @@ if __name__ == "__main__":
     exit_code = main()
     if exit_code:
         raise RuntimeError(f"bundle task failed with exit code {exit_code}")
-

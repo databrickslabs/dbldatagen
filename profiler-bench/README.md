@@ -426,15 +426,18 @@ The reference sampler is designed for benchmark tiers up to `s` (about 100,000 r
 
 `profiler_bench.runner` compares a frozen **baseline** profiler build with a **candidate** build under a frozen
 harness. Official runs use the Databricks Asset Bundle in this directory. Both jobs share one bundle-managed
-all-purpose cluster running DBR 18 LTS with `Standard_E16ds_v5` driver and workers, Power User Compute policy,
+all-purpose cluster running DBR 18 LTS with a `Standard_E32ds_v5` driver and `Standard_E16ds_v5` workers, Power User Compute policy,
 spot with fallback, 128 shuffle partitions, and 30-minute auto-termination. `worker_count` is a bundle variable
-and defaults to **2** (the autoscale minimum and maximum are both pinned to it).
+and defaults to **2** (the autoscale minimum and maximum are both pinned to it). `driver_node_type` defaults to
+`Standard_E32ds_v5`.
 
-The `benchmark` job has sequential baseline, candidate, and evaluation tasks and permits only one concurrent run.
+The `benchmark` job permits only one concurrent run. Accuracy fidelity fans out over build × dataset cells with at
+at most 32 `(build, dataset, seed)` cells active on the shared cluster; baseline and candidate cells may overlap. After fidelity finishes,
+baseline and candidate speed tasks run sequentially and alone, followed by evaluation.
 Each task installs wheels in its task-scoped environment, preventing build collisions or cross-run leakage. Each
-build task installs its own profiler wheel plus the immutable harness wheel, clears cached tables and temporary
-views at task boundaries, then loops through datasets, speed samples, and
-paired fidelity seeds in process on the cluster's active Spark session. Session timezone, ANSI mode, and Arrow are
+cell installs its own profiler wheel plus the immutable harness wheel, clears cached tables and temporary views at
+task boundaries, then scores one fidelity seed on the cluster's active Spark session.
+Session timezone, ANSI mode, and Arrow are
 set explicitly and recorded in `run.json`. Progress is logged for every dataset, sample, and seed. Results are
 written atomically under `/Volumes/gh_workspace_001/profiler_bench/runs/<experiment_id>/`. The `tests` job installs
 the branch wheels per task and runs `pytest profiler/tests profiler-bench/tests` independently on the same cluster,
@@ -442,6 +445,20 @@ so both suites report even when one fails. On Databricks only, the two streaming
 skipped because an intentionally terminated stream fails the command after pytest catches it; the local Spark suite
 continues to cover recovery before and after checkpoint persistence. Each task has a 60-minute timeout and each job
 has a hard cap.
+
+Every fidelity sample records wall time and driver-process CPU time for data load/generation, profile warmup and
+profile, sampling, bounded Spark collection, reconstruction groups, table and cross-table discriminators, privacy,
+ceiling computation/cache access, and result writes. Generation, profiling, table statistics, constraints, keys,
+and foreign-key checks issue Spark jobs. Numpy sampling, marginal/dependence scoring, sklearn discriminators, and
+parts of the privacy audit are driver-side Python; bounded collection, cross-table discriminators, and privacy are
+mixed Spark/driver phases. The gap between wall and driver CPU around a Spark phase is reported as Spark-wait wall
+time, not as executor CPU, which the task process cannot attribute directly.
+
+The tier-`s` graph declares 100 fidelity iterations (2 builds × 10 datasets × 5 seeds). Iterations for the same
+build and dataset share a Volume-backed profile guarded by an exclusive lock: the first seed generates or loads the
+dataset, profiles it, and atomically writes `shared/<build>/<dataset>/profile.json`; peers wait and then reuse it.
+Ceilings use the same pattern through the existing locked, atomic ceiling cache. Cache hits and lock-wait time are
+recorded in each sample, so concurrency does not silently duplicate shared work.
 
 The local launcher only builds and uploads wheels, deploys the bundle, starts a bundle run, prints its Jobs URL,
 polls it (including transient authorization failures), and downloads benchmark results:

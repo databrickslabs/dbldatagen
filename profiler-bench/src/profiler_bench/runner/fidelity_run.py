@@ -78,23 +78,50 @@ def score_one_seed(
         if scores.privacy_status is not None:
             applicability["privacy_status"] = scores.privacy_status
         return {
-            "kind": "fidelity", "role": role, "dataset": dataset, "tier": tier, "seed": seed, "ok": True,
-            "reconstruction": scores.reconstruction, "structure": scores.structure, **applicability,
-            "privacy_passed": scores.privacy_passed, "privacy_unmeasured": scores.privacy_unmeasured,
-            "ceiling": scores.ceiling, "relative_reconstruction": scores.relative_reconstruction,
-            "discriminator_gap": scores.discriminator_gap, "discriminator_auc": scores.discriminator_auc,
+            "kind": "fidelity",
+            "role": role,
+            "dataset": dataset,
+            "tier": tier,
+            "seed": seed,
+            "ok": True,
+            "reconstruction": scores.reconstruction,
+            "structure": scores.structure,
+            **applicability,
+            "privacy_passed": scores.privacy_passed,
+            "privacy_unmeasured": scores.privacy_unmeasured,
+            "ceiling": scores.ceiling,
+            "relative_reconstruction": scores.relative_reconstruction,
+            "discriminator_gap": scores.discriminator_gap,
+            "discriminator_auc": scores.discriminator_auc,
             "discriminator_log_loss": scores.discriminator_log_loss,
-            "reconstruction_groups": scores.reconstruction_groups, "detail": scores.detail,
+            "reconstruction_groups": scores.reconstruction_groups,
+            "detail": scores.detail,
+            "timings": scores.timings,
             "metrics_config_hash": scores.metrics_config_hash,
         }
     except Exception as error:
-        return {"kind": "fidelity", "role": role, "dataset": dataset, "tier": tier, "seed": seed, "ok": False,
-                "error_class": type(error).__name__, "error": str(error)}
+        return {
+            "kind": "fidelity",
+            "role": role,
+            "dataset": dataset,
+            "tier": tier,
+            "seed": seed,
+            "ok": False,
+            "error_class": type(error).__name__,
+            "error": str(error),
+        }
 
 
 def _one_seed(
-    *, role: str, dataset: str, tier: str, seed: int, profile: dict[str, Any], scorer: Scorer,
-    samples_dir: Path, dataset_seed: int
+    *,
+    role: str,
+    dataset: str,
+    tier: str,
+    seed: int,
+    profile: dict[str, Any],
+    scorer: Scorer,
+    samples_dir: Path,
+    dataset_seed: int,
 ) -> dict[str, Any]:
     """Scores and writes one seed; retained as the small unit-test seam."""
     record = score_one_seed(
@@ -104,19 +131,35 @@ def _one_seed(
     return record
 
 
-def _representative_profiles(records: Sequence[dict[str, Any]], datasets: Sequence[str], tier: str) -> dict[str, dict[str, dict[str, Any]]]:
+def _representative_profiles(
+    records: Sequence[dict[str, Any]], datasets: Sequence[str], tier: str
+) -> dict[str, dict[str, dict[str, Any]]]:
     profiles: dict[str, dict[str, dict[str, Any]]] = {"baseline": {}, "candidate": {}}
     for record in records:
         role, dataset = str(record.get("role")), str(record.get("dataset"))
-        if (record.get("kind") == "speed" and record.get("ok") and record.get("tier") == tier
-                and dataset in datasets and role in profiles and isinstance(record.get("profile"), dict)):
+        if (
+            record.get("kind") == "speed"
+            and record.get("ok")
+            and record.get("tier") == tier
+            and dataset in datasets
+            and role in profiles
+            and isinstance(record.get("profile"), dict)
+        ):
             profiles[role].setdefault(dataset, record["profile"])
     return profiles
 
 
 def _failed_seed(role: str, dataset: str, tier: str, seed: int, error_class: str, error: str) -> dict[str, Any]:
-    return {"kind": "fidelity", "role": role, "dataset": dataset, "tier": tier, "seed": seed, "ok": False,
-            "error_class": error_class, "error": error}
+    return {
+        "kind": "fidelity",
+        "role": role,
+        "dataset": dataset,
+        "tier": tier,
+        "seed": seed,
+        "ok": False,
+        "error_class": error_class,
+        "error": error,
+    }
 
 
 def _write_sample(samples_dir: Path, record: dict[str, Any]) -> None:

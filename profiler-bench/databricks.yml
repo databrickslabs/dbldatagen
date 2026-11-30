@@ -9,6 +9,9 @@ sync:
     - ..
 
 variables:
+  driver_node_type:
+    description: Driver node type used by benchmark and test jobs.
+    default: Standard_E32ds_v5
   worker_count:
     description: Number of Standard_E16ds_v5 workers used by benchmark and test jobs.
     default: 2

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import fcntl
 import os
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, runtime_checkable
 
 from profiler_bench.catalog import REAL_DATASETS
+from profiler_bench.runner.phase_timing import ACTIVE_TIMINGS
 
 
 if TYPE_CHECKING:
@@ -52,6 +54,7 @@ class FidelityScores:
     discriminator_auc: float | None = None
     discriminator_log_loss: float | None = None
     reconstruction_groups: dict[str, float] = field(default_factory=dict)
+    timings: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Returns a JSON-serializable mapping."""
@@ -59,6 +62,26 @@ class FidelityScores:
 
 
 _RealParts = tuple[dict[str, Any], dict[str, Any], dict[str, dict[str, float]]]
+T = TypeVar("T")
+
+
+def _timed(timings: list[dict[str, Any]], name: str, execution: str, function: Callable[[], T]) -> T:
+    wall = time.perf_counter()
+    cpu = time.process_time()
+    token = ACTIVE_TIMINGS.set(timings)
+    try:
+        result = function()
+    finally:
+        ACTIVE_TIMINGS.reset(token)
+    timings.append(
+        {
+            "phase": name,
+            "execution": execution,
+            "wall_s": time.perf_counter() - wall,
+            "driver_cpu_s": time.process_time() - cpu,
+        }
+    )
+    return result
 
 
 @runtime_checkable
@@ -416,30 +439,64 @@ def _score_with_real_modules(
 
     spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
     spark.conf.set("spark.sql.session.timeZone", "UTC")
-    real = load(dataset, tier, seed=structure_seed, spark=spark, sample_seed=sample_seed)
+    timings: list[dict[str, Any]] = []
+    real = _timed(
+        timings,
+        "data_load",
+        "spark",
+        lambda: load(dataset, tier, seed=structure_seed, spark=spark, sample_seed=sample_seed),
+    )
     manifest = materialize(dataset, tier, seed=structure_seed, sample_seed=sample_seed).manifest
     loaded = load_profile(profile, strict=False)
-    synth = scorer.sample(loaded, spark, seed=seed).tables
+    synth = _timed(
+        timings, "sample", "mixed_driver_numpy_spark", lambda: scorer.sample(loaded, spark, seed=seed).tables
+    )
     config = load_config()
     holdout_seed = sample_seed + config.sampling.holdout_sample_offset
     ceiling_seeds = {structure_seed, structure_seed + config.sampling.ceiling_sample_offset}
     if holdout_seed == sample_seed or holdout_seed in ceiling_seeds:
         raise ValueError("privacy holdout seed overlaps the profiled sample or ceiling samples")
-    holdout = load(dataset, tier, seed=structure_seed, spark=spark, sample_seed=holdout_seed)
-    reconstruction = scorer.score_reconstruction(real, synth, manifest, seed=seed)
-    structure = scorer.score_structure(loaded, manifest, real=real, sample_seed=sample_seed, seed=seed)
-    privacy = scorer.score_privacy(
-        real,
-        synth,
-        loaded,
-        manifest,
-        holdout=holdout,
-        sample_seed=sample_seed,
-        seed=seed,
+    holdout = _timed(
+        timings,
+        "holdout_load",
+        "spark",
+        lambda: load(dataset, tier, seed=structure_seed, spark=spark, sample_seed=holdout_seed),
+    )
+    reconstruction = _timed(
+        timings,
+        "reconstruction_groups",
+        "mixed_spark_driver",
+        lambda: scorer.score_reconstruction(real, synth, manifest, seed=seed),
+    )
+    structure = _timed(
+        timings,
+        "structure",
+        "mixed_spark_driver",
+        lambda: scorer.score_structure(loaded, manifest, real=real, sample_seed=sample_seed, seed=seed),
+    )
+    privacy = _timed(
+        timings,
+        "privacy_checks",
+        "mixed_spark_driver_loops",
+        lambda: scorer.score_privacy(
+            real, synth, loaded, manifest, holdout=holdout, sample_seed=sample_seed, seed=seed
+        ),
     )
     if not isinstance(privacy.passed, bool):
         raise RuntimeError("privacy scorer did not produce a pass/fail result")
-    ceiling = scorer._ceiling(dataset, tier, structure_seed=structure_seed)
+    cache_hit = (
+        dataset,
+        tier,
+        structure_seed,
+        scorer.harness_hash,
+        scorer.metrics_config_hash,
+    ) in scorer._ceiling_cache
+    ceiling = _timed(
+        timings,
+        "ceiling_cache_hit" if cache_hit else "ceiling_compute_or_disk_load",
+        "mixed_spark_driver",
+        lambda: scorer._ceiling(dataset, tier, structure_seed=structure_seed),
+    )
     relative = float(reconstruction.relative_to(ceiling))
     privacy_unmeasured = [check.name for check in privacy.checks if check.detail.get("unmeasured", 0.0) > 0.0]
     return FidelityScores(
@@ -465,6 +522,7 @@ def _score_with_real_modules(
             },
         },
         metrics_config_hash=str(reconstruction.config_hash),
+        timings=timings,
         **_discriminator_fields(reconstruction, ceiling),
     )
 
@@ -509,29 +567,48 @@ def _score_real_dataset(
     spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     spec = REAL_DATASETS[dataset]
+    timings: list[dict[str, Any]] = []
     manifest = materialize_part(spec, tier, "profiled", scorer.real_root).manifest
     from profiler_bench.fidelity.privacy import shuffled_columns  # noqa: PLC0415
 
-    real, holdout, overlap = _real_parts(scorer, dataset, tier, spark)
+    real, holdout, overlap = _timed(timings, "data_load", "spark", lambda: _real_parts(scorer, dataset, tier, spark))
     chance = {table: shuffled_columns(frame, seed, table) for table, frame in real.items()}
     loaded = load_profile(profile, strict=False)
-    synth = scorer.sample(loaded, spark, seed=seed).tables
-    reconstruction = scorer.score_reconstruction(real, synth, manifest, seed=seed)
+    synth = _timed(
+        timings, "sample", "mixed_driver_numpy_spark", lambda: scorer.sample(loaded, spark, seed=seed).tables
+    )
+    reconstruction = _timed(
+        timings,
+        "reconstruction_groups",
+        "mixed_spark_driver",
+        lambda: scorer.score_reconstruction(real, synth, manifest, seed=seed),
+    )
     min_rows = max(int(loaded.privacy.min_value_count), MIN_INDEPENDENT_ROWS)
-    privacy = scorer.score_privacy(
-        real,
-        synth,
-        loaded,
-        manifest,
-        holdout=holdout,
-        sample_seed=sample_seed,
-        seed=seed,
-        chance=chance,
-        min_independent_rows=min_rows,
+    privacy = _timed(
+        timings,
+        "privacy_checks",
+        "mixed_spark_driver_loops",
+        lambda: scorer.score_privacy(
+            real,
+            synth,
+            loaded,
+            manifest,
+            holdout=holdout,
+            sample_seed=sample_seed,
+            seed=seed,
+            chance=chance,
+            min_independent_rows=min_rows,
+        ),
     )
     if not isinstance(privacy.passed, bool):
         raise RuntimeError("privacy scorer did not produce a pass/fail result")
-    ceiling = scorer._ceiling(dataset, tier, structure_seed=0)
+    cache_hit = (dataset, tier, 0, scorer.harness_hash, scorer.metrics_config_hash) in scorer._ceiling_cache
+    ceiling = _timed(
+        timings,
+        "ceiling_cache_hit" if cache_hit else "ceiling_compute_or_disk_load",
+        "mixed_spark_driver",
+        lambda: scorer._ceiling(dataset, tier, structure_seed=0),
+    )
     relative = float(reconstruction.relative_to(ceiling))
     return FidelityScores(
         reconstruction=float(reconstruction.score),
@@ -561,6 +638,7 @@ def _score_real_dataset(
             "split": SPLIT,
         },
         metrics_config_hash=str(reconstruction.config_hash),
+        timings=timings,
         **_discriminator_fields(reconstruction, ceiling),
     )
 
