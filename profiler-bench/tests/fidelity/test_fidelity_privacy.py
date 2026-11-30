@@ -833,3 +833,90 @@ def test_dcr_collects_full_synth_rows_before_projecting(spark: SparkSession, mon
     assert check.name.endswith(".dcr_ratio")
     # collect order: real, synth, holdout — synth must still include the non-shared column.
     assert any("noise" in cols for cols in seen), seen
+
+
+def _collision(
+    real: dict[str, DataFrame], profile: Profile, email: str | None = None
+) -> tuple[dict[str, DataFrame], dict, str]:
+    """Returns real frames whose first customer's email is a k-safe `orders.status` value published as a top value."""
+    k = profile.privacy.min_value_count
+    status = next(v for v, n in sorted(_status_counts(real).items(), key=lambda i: -i[1]) if n >= k and len(v) >= 5)
+    planted = real["customers"].withColumn(
+        "email",
+        F.when(F.row_number().over(Window.orderBy("customer_id")) == 1, F.lit(email or status)).otherwise(
+            F.col("email")
+        ),
+    )
+    data = profile.model_dump(mode="json")
+    orders = next(t for t in data["tables"] if t["name"] == "orders")
+    column = next(c for c in orders["columns"] if c["name"] == "status")
+    column["string"] = {**(column.get("string") or {}), "top_values": [{"value": status, "frequency": 0.5}]}
+    return {**real, "customers": planted}, data, status
+
+
+def _profile_check(spark: SparkSession, frames: dict[str, DataFrame], data: dict) -> dict:
+    score = score_privacy(
+        frames, _independent(spark), Profile.model_validate(data), materialize("retail", "xs", 0).manifest
+    )
+    return {c.name: c for c in score.checks}
+
+
+def test_k_safe_cross_column_collision_is_excused(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    frames, data, _ = _collision(real, profile)
+    detail = _profile_check(spark, frames, data)
+    for name in ("profile.sensitive_value_leaks", "profile.k_threshold"):
+        assert detail[name].passed, detail[name].detail
+        assert detail[name].detail[privacy.EXCUSED] >= 1.0
+    assert detail["profile.sensitive_value_leaks"].detail[privacy.EXCUSED] >= 2.0
+
+
+def test_collision_with_a_sub_k_literal_fails(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    email = real["customers"].orderBy("customer_id").collect()[0]["email"]
+    frames, data, _ = _collision(real, profile, email)
+    orders = next(t for t in data["tables"] if t["name"] == "orders")
+    column = next(c for c in orders["columns"] if c["name"] == "status")
+    column["string"]["top_values"] = [{"value": email, "frequency": 0.5}]
+    planted = real["orders"].withColumn(
+        "status",
+        F.when(F.row_number().over(Window.orderBy("order_id")) == 1, F.lit(email)).otherwise(F.col("status")),
+    )
+    detail = _profile_check(spark, {**frames, "orders": planted}, data)
+    leaks = detail["profile.sensitive_value_leaks"]
+    assert not leaks.passed
+    assert any(k.startswith("sensitive_value_in_profile:customers.email:") and "top_values" in k for k in leaks.detail)
+    assert privacy.EXCUSED not in leaks.detail
+
+
+def test_collision_in_a_pattern_fails(spark: SparkSession, real: dict[str, DataFrame], profile: Profile) -> None:
+    frames, data, status = _collision(real, profile)
+    orders = next(t for t in data["tables"] if t["name"] == "orders")
+    column = next(c for c in orders["columns"] if c["name"] == "status")
+    column["string"]["patterns"] = [{"regex": re.escape(status), "coverage": 0.5}]
+    leaks = _profile_check(spark, frames, data)["profile.sensitive_value_leaks"]
+    assert not leaks.passed
+    assert any(k.startswith("sensitive_value_in_profile:customers.email:") and "patterns" in k for k in leaks.detail)
+
+
+def test_collision_with_the_sensitive_columns_own_top_value_fails(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    frames, data, status = _collision(real, profile)
+    customers = next(t for t in data["tables"] if t["name"] == "customers")
+    column = next(c for c in customers["columns"] if c["name"] == "email")
+    column["string"] = {**(column.get("string") or {}), "top_values": [{"value": status, "frequency": 0.1}]}
+    leaks = _profile_check(spark, frames, data)["profile.sensitive_value_leaks"]
+    assert not leaks.passed
+    own = f"sensitive_value_in_profile:customers.email:$.tables[{data['tables'].index(customers)}].columns["
+    assert any(k.startswith(own) and "top_values" in k for k in leaks.detail)
+
+
+def test_substring_of_a_k_safe_literal_fails(spark: SparkSession, real: dict[str, DataFrame], profile: Profile) -> None:
+    _, _, status = _collision(real, profile)
+    frames, data, _ = _collision(real, profile, status[:-1])
+    leaks = _profile_check(spark, frames, data)["profile.sensitive_value_leaks"]
+    assert not leaks.passed
+    assert any(k.startswith("sensitive_value_in_profile:customers.email:") and "top_values" in k for k in leaks.detail)

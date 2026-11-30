@@ -301,6 +301,13 @@ for each profile string that holds it. The concatenation of all strings counts o
 holds, the sampled text scan counts only values the full scan missed, and a check's value counts hits, not the
 `<reason>:<path>` detail keys that locate them.
 
+One collision is excused: a sensitive value that equals a `top_values` literal of another column, when that column is
+not sensitive (no privacy class, in no quasi-identifier set, no profile semantic) and the literal occurs in at least
+`privacy.min_value_count` of its real rows, e.g. a last name equal to a published day name. The value then gives
+nothing away beyond a k-safe category. Such hits are counted under `excused_cross_column_collisions` in the detail of
+both profile checks and do not fail them; the same value in a pattern, in the sensitive column's own top values, inside
+a longer string, or as a literal held by fewer than k rows of its column still fails.
+
 **Real datasets** (`--suite real`) adjust the data checks:
 - The holdout baseline is the holdout part's rows that equal no profiled row (`privacy.independent_rows`).
 - Copy and partial-copy checks are a membership test on the non-key columns: the synth's match rate against the
