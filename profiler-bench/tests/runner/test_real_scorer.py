@@ -254,7 +254,9 @@ def test_real_dataset_scores_parts_and_skips_structure(monkeypatch: Any, tmp_pat
         kept.cache = lambda: kept
         return kept
 
-    def load_part(dataset: Any, tier: str, part: str, spark: Any, root: Any) -> dict[str, SimpleNamespace]:
+    def load_part(
+        dataset: Any, tier: str, part: str, spark: Any, root: Any, check_hash: bool = True
+    ) -> dict[str, SimpleNamespace]:
         assert (dataset.name, tier) == ("nyctaxi_trips", "s")
         roots.append(root)
         return parts[part]

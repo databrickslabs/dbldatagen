@@ -148,7 +148,14 @@ def _datasets(suite: str, selected: str) -> list[str]:
 
 
 def _profile(
-    dataset: str, tier: str, dataset_seed: int, spark: Any, cache: Path, *, warmup: bool = True
+    dataset: str,
+    tier: str,
+    dataset_seed: int,
+    spark: Any,
+    cache: Path,
+    *,
+    warmup: bool = True,
+    check_real_hash: bool = True,
 ) -> dict[str, Any]:
     from dbldatagen_profiler.engines.spark.engine import profile_tables
     from dbldatagen_profiler.model import dump_profile, load_profile
@@ -159,7 +166,7 @@ def _profile(
     load_wall = time.perf_counter()
     load_cpu = time.process_time()
     tables = (
-        load_part(REAL_DATASETS[dataset], tier, "profiled", spark, cache)
+        load_part(REAL_DATASETS[dataset], tier, "profiled", spark, cache, check_hash=check_real_hash)
         if dataset in REAL_DATASETS
         else load(dataset, tier, seed=dataset_seed, spark=spark, sample_seed=dataset_seed)
     )
@@ -240,6 +247,25 @@ def _stage_real(dataset: str, tier: str, spark: Any, cache: Path) -> None:
     for part in ("profiled", "ceiling", "holdout"):
         print(f"phase=real-split dataset={dataset} part={part} tier={tier}", flush=True)
         materialize_part(spec, tier, part, cache)
+
+
+def _real_cache_path(dataset: str, tier: str) -> Path:
+    """Returns a cross-run cache keyed by the frozen source and split policy."""
+    from profiler_bench.catalog import REAL_DATASETS
+    from profiler_bench.catalog.real import REAL_SUBSET_CAP, REAL_SUBSET_METHOD, SPLIT
+    from profiler_bench.databricks.io import REAL_CACHE_ROOT
+
+    spec = REAL_DATASETS[dataset]
+    identity = {
+        "dataset": dataset,
+        "hashes": dict(sorted(spec.hashes.items())),
+        "split": SPLIT,
+        "tier": tier,
+        "subset_cap": REAL_SUBSET_CAP if tier == "s" else None,
+        "subset_method": REAL_SUBSET_METHOD if tier == "s" else None,
+    }
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return REAL_CACHE_ROOT / dataset / f"{tier}-{digest}"
 
 
 def _run_build(args: argparse.Namespace) -> int:
@@ -402,7 +428,7 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
         return 0
     root = experiment_root(args.experiment_id)
     cache = root / "cache" / args.role
-    real_cache = root / "cache" / "real"
+    real_cache = _real_cache_path(dataset, args.tier) if dataset in REAL_DATASETS else root / "cache" / "real"
     cache.mkdir(parents=True, exist_ok=True)
     real_cache.mkdir(parents=True, exist_ok=True)
     os.environ["PROFILER_BENCH_CACHE"] = str(cache)
@@ -412,17 +438,20 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
         harness_hash=harness.harness_hash,
         metrics_config_hash=harness.metrics_config_hash,
         real_root=real_cache,
+        real_check_hash=False,
     )
     if scorer is None:
         raise RuntimeError("real scorer is unavailable")
     print(f"phase=dataset-start role={args.role} dataset={dataset} seed={args.seed}", flush=True)
     if dataset in REAL_DATASETS:
-        real_shared = root / "shared" / "real" / dataset
-        staged_path = real_shared / f"{args.tier}.json"
-        with directory_lock(real_shared / f"{args.tier}.lock"):
+        staged_path = real_cache / "READY.json"
+        with directory_lock(real_cache.with_name(real_cache.name + ".lock")):
             if not staged_path.is_file():
                 _stage_real(dataset, args.tier, spark, real_cache)
-                atomic_json(staged_path, {"dataset": dataset, "tier": args.tier, "source": "active_spark"})
+                atomic_json(
+                    staged_path,
+                    {"dataset": dataset, "tier": args.tier, "source": "active_spark", "cache": str(real_cache)},
+                )
     shared = root / "shared" / args.role / dataset
     profile_path = shared / "profile.json"
     lock_path = shared / "profile.lock"
@@ -457,6 +486,7 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
                 spark,
                 real_cache if dataset in REAL_DATASETS else cache,
                 warmup=False,
+                check_real_hash=False,
             )
             atomic_json(profile_path, measured["profile"])
             measured["timings"].insert(0, wait_timing)

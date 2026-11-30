@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 @contextmanager
-def directory_lock(path: Path, timeout_s: float = 3600.0) -> Iterator[None]:
+def directory_lock(path: Path, timeout_s: float = 3600.0, stale_after_s: float = 3600.0) -> Iterator[None]:
     """Acquires a cross-process lock using an atomic directory creation."""
     deadline = time.monotonic() + timeout_s
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -19,6 +19,13 @@ def directory_lock(path: Path, timeout_s: float = 3600.0) -> Iterator[None]:
             path.mkdir()
             break
         except FileExistsError:
+            try:
+                stale = time.time() - path.stat().st_mtime >= stale_after_s
+            except FileNotFoundError:
+                continue
+            if stale:
+                shutil.rmtree(path, ignore_errors=True)
+                continue
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"timed out waiting for shared lock {path}") from None
             time.sleep(0.5)

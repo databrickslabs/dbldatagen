@@ -458,7 +458,8 @@ The tier-`s` graph declares 100 fidelity iterations (2 builds × 10 datasets × 
 build and dataset share a Volume-backed profile guarded by an exclusive lock: the first seed generates or loads the
 dataset, profiles it, and atomically writes `shared/<build>/<dataset>/profile.json`; peers wait and then reuse it.
 Real datasets are read directly from their workspace tables through the active Spark session. The first seed
-validates the canonical hashes and creates one run-scoped split shared by both builds; waiting seeds reuse it.
+validates the canonical hashes and creates one Volume-backed split shared by both builds and later runs; waiting
+seeds reuse it. The cache key covers the pinned table hashes, fidelity tier, subset cap/method, and split policy.
 Ceilings use the same pattern through the existing locked, atomic ceiling cache. Cache hits and lock-wait time are
 recorded in each sample, so concurrency does not silently duplicate shared work.
 

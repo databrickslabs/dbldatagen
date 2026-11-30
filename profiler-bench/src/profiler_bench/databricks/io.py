@@ -12,6 +12,7 @@ from typing import Any
 
 
 RUNS_ROOT = Path("/Volumes/gh_workspace_001/profiler_bench/runs")
+REAL_CACHE_ROOT = RUNS_ROOT / "_real_cache"
 
 
 def experiment_root(experiment_id: str) -> Path:

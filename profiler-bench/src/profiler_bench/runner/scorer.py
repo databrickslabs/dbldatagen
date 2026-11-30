@@ -254,6 +254,7 @@ def scorer_from_spec(spec: dict[str, Any]) -> Scorer:
         harness_hash=str(spec["harness_hash"]),
         metrics_config_hash=str(spec["metrics_config_hash"]),
         real_root=Path(str(spec["real_root"])) if spec.get("real_root") else None,
+        real_check_hash=bool(spec.get("real_check_hash", True)),
     )
     if scorer is None:
         raise RuntimeError("real scorer is not importable in the fidelity worker")
@@ -261,7 +262,12 @@ def scorer_from_spec(spec: dict[str, Any]) -> Scorer:
 
 
 def real_scorer_spec(
-    *, cache_dir: Path, harness_hash: str, metrics_config_hash: str, real_root: Path | None = None
+    *,
+    cache_dir: Path,
+    harness_hash: str,
+    metrics_config_hash: str,
+    real_root: Path | None = None,
+    real_check_hash: bool = True,
 ) -> dict[str, Any]:
     """Returns a worker specification that builds the real sampler+fidelity scorer."""
     spec: dict[str, Any] = {
@@ -269,6 +275,7 @@ def real_scorer_spec(
         "cache_dir": str(cache_dir),
         "harness_hash": harness_hash,
         "metrics_config_hash": metrics_config_hash,
+        "real_check_hash": real_check_hash,
     }
     if real_root is not None:
         spec["real_root"] = str(real_root)
@@ -276,7 +283,12 @@ def real_scorer_spec(
 
 
 def try_real_scorer(
-    *, cache_dir: Path, harness_hash: str, metrics_config_hash: str, real_root: Path | None = None
+    *,
+    cache_dir: Path,
+    harness_hash: str,
+    metrics_config_hash: str,
+    real_root: Path | None = None,
+    real_check_hash: bool = True,
 ) -> Scorer | None:
     """Returns a real sampler+fidelity scorer when those modules are importable, else None.
 
@@ -296,6 +308,7 @@ def try_real_scorer(
         harness_hash=harness_hash,
         metrics_config_hash=metrics_config_hash,
         real_root=real_root,
+        real_check_hash=real_check_hash,
     )
 
 
@@ -310,6 +323,7 @@ class _RealScorer:
     harness_hash: str
     metrics_config_hash: str
     real_root: Path | None = None
+    real_check_hash: bool = True
     _real_parts: dict[tuple[str, str], _RealParts] = field(default_factory=dict)
     _ceiling_cache: dict[tuple[str, str, int, str, str], ReconstructionScore] = field(default_factory=dict)
 
@@ -539,9 +553,9 @@ def _real_ceiling(scorer: _RealScorer, dataset: str, tier: str, spark: SparkSess
     from profiler_bench.catalog.real import load_part, materialize_part  # noqa: PLC0415
 
     spec = REAL_DATASETS[dataset]
-    manifest = materialize_part(spec, tier, "profiled", scorer.real_root).manifest
-    profiled = load_part(spec, tier, "profiled", spark, scorer.real_root)
-    stand_in = load_part(spec, tier, "ceiling", spark, scorer.real_root)
+    manifest = materialize_part(spec, tier, "profiled", scorer.real_root, scorer.real_check_hash).manifest
+    profiled = load_part(spec, tier, "profiled", spark, scorer.real_root, scorer.real_check_hash)
+    stand_in = load_part(spec, tier, "ceiling", spark, scorer.real_root, scorer.real_check_hash)
     return cast("ReconstructionScore", scorer.score_reconstruction(profiled, stand_in, manifest, seed=0))
 
 
@@ -564,7 +578,7 @@ def _score_real_dataset(
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     spec = REAL_DATASETS[dataset]
     timings: list[dict[str, Any]] = []
-    manifest = materialize_part(spec, tier, "profiled", scorer.real_root).manifest
+    manifest = materialize_part(spec, tier, "profiled", scorer.real_root, scorer.real_check_hash).manifest
     from profiler_bench.fidelity.privacy import shuffled_columns  # noqa: PLC0415
 
     real, holdout, overlap = _timed(timings, "data_load", "spark", lambda: _real_parts(scorer, dataset, tier, spark))
@@ -653,8 +667,8 @@ def _real_parts(scorer: _RealScorer, dataset: str, tier: str, spark: SparkSessio
     key = (dataset, tier)
     if key not in scorer._real_parts:
         spec = REAL_DATASETS[dataset]
-        real = load_part(spec, tier, "profiled", spark, scorer.real_root)
-        holdout = load_part(spec, tier, "holdout", spark, scorer.real_root)
+        real = load_part(spec, tier, "profiled", spark, scorer.real_root, scorer.real_check_hash)
+        holdout = load_part(spec, tier, "holdout", spark, scorer.real_root, scorer.real_check_hash)
         independent = {t: independent_rows(frame, real[t]).cache() for t, frame in holdout.items()}
         overlap: dict[str, dict[str, float]] = {}
         for table in real:

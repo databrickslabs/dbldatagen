@@ -496,8 +496,13 @@ def subset(dataset: RealDataset, tables: Mapping[str, pa.Table], cap: int) -> di
         if name in roots and table.num_rows > cap:
             columns = specs[name].primary_key or [f.name for f in table.schema if not pa.types.is_nested(f.type)]
             table = table.filter(_hash_below(table, columns, name, cap / table.num_rows))
-        for fk in (fk for fk in dataset.foreign_keys if fk.child_table == name):
-            table = table.filter(_references(table, fk, kept[fk.parent_table]))
+        references = [
+            _references(table, fk, kept[fk.parent_table])
+            for fk in dataset.foreign_keys
+            if fk.child_table == name
+        ]
+        if references:
+            table = table.filter(reduce(pc.and_, references))
         kept[name] = table
     return {name: kept[name] for name in specs}
 
