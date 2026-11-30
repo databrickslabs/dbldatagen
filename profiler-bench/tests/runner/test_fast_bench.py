@@ -47,6 +47,15 @@ def test_effective_speed_samples_by_proposal_type() -> None:
     assert effective_speed_samples(policy, "accuracy") == {"xs": 2, "r": 2, "s": 15, "m": 15}
 
 
+def test_recorded_command_sanitizes_absolute_option_values(tmp_path: Path) -> None:
+    command = ["task.py", f"--repo-root={tmp_path / 'repo'}", str(tmp_path / "policy.json")]
+    assert experiment._recorded_command(command, tmp_path) == [
+        "task.py",
+        "--repo-root=<repo>/repo",
+        "<repo>/policy.json",
+    ]
+
+
 def _speed(role: str, dataset: str, tier: str, index: int) -> dict[str, Any]:
     return {
         "kind": "speed",

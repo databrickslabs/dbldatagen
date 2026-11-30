@@ -221,5 +221,8 @@ def load(
         raise RuntimeError("load needs a SparkSession")
     instance = materialize(name, tier, seed, check_hash=check_hash, sample_seed=sample_seed)
     return {
-        t.name: session.read.parquet(spark_fs_path(instance.table_path(t.name))) for t in instance.manifest.tables
+        t.name: session.read.option("datetimeRebaseMode", "CORRECTED").parquet(
+            spark_fs_path(instance.table_path(t.name))
+        )
+        for t in instance.manifest.tables
     }

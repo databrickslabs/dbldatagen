@@ -371,7 +371,10 @@ def load_part(
     """Returns the tables of one benchmark part as Spark DataFrames, materializing it first if needed."""
     instance = materialize_part(dataset, tier, part, root, check_hash)
     return {
-        t.name: spark.read.parquet(spark_fs_path(instance.table_path(t.name))) for t in instance.manifest.tables
+        t.name: spark.read.option("datetimeRebaseMode", "CORRECTED").parquet(
+            spark_fs_path(instance.table_path(t.name))
+        )
+        for t in instance.manifest.tables
     }
 
 

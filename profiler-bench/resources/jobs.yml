@@ -93,6 +93,8 @@ resources:
         - {name: harness_wheel, default: ""}
         - {name: profiler_repo_root, default: "${workspace.file_path}"}
         - {name: profiler_pytest_targets, default: tests}
+        - {name: bench_runner_targets, default: tests/runner}
+        - {name: bench_sampler_targets, default: "tests/sampler|tests/test_cli.py|tests/test_determinism.py|tests/test_manifest.py|tests/test_public.py|tests/test_real.py|tests/test_real_export.py|tests/test_real_split.py|tests/test_realized.py|tests/test_stats.py|tests/test_tiers.py|tests/test_truth.py"}
       tasks:
         - task_key: pytest_profiler
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
@@ -174,7 +176,7 @@ resources:
               - --harness-wheel={{job.parameters.harness_wheel}}
               - --repo-root=${workspace.file_path}
               - --package=profiler-bench
-              - --pytest-targets=tests/runner
+              - --pytest-targets={{job.parameters.bench_runner_targets}}
               - --pytest-ignore=tests/runner/test_fast_bench.py
         - task_key: pytest_bench_sampler_catalog
           depends_on: [{task_key: pytest_bench_runner_rest}]
@@ -188,5 +190,5 @@ resources:
               - --harness-wheel={{job.parameters.harness_wheel}}
               - --repo-root=${workspace.file_path}
               - --package=profiler-bench
-              - --pytest-targets=tests/sampler|tests/test_cli.py|tests/test_determinism.py|tests/test_manifest.py|tests/test_public.py|tests/test_real.py|tests/test_real_export.py|tests/test_real_split.py|tests/test_realized.py|tests/test_stats.py|tests/test_tiers.py|tests/test_truth.py
+              - --pytest-targets={{job.parameters.bench_sampler_targets}}
 

@@ -140,7 +140,14 @@ def _recorded_identity(identity: dict[str, Any], repo_root: Path) -> dict[str, A
 
 def _recorded_command(command: Sequence[str], repo_root: Path) -> list[str]:
     """Returns command arguments with absolute paths made portable."""
-    return [_recorded_path(arg, repo_root) if Path(arg).is_absolute() else arg for arg in command]
+    recorded = []
+    for arg in command:
+        option, separator, value = arg.partition("=")
+        if separator and Path(value).is_absolute():
+            recorded.append(f"{option}={_recorded_path(value, repo_root)}")
+        else:
+            recorded.append(_recorded_path(arg, repo_root) if Path(arg).is_absolute() else arg)
+    return recorded
 
 
 def _resolve_stage_policy(config: ExperimentConfig) -> tuple[str, dict[str, Any]]:

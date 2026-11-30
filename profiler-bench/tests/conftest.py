@@ -66,6 +66,12 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if os.environ.get("DATABRICKS_RUNTIME_VERSION"):
+        decimal_conversion = pytest.mark.filterwarnings(
+            "ignore:The conversion of DecimalType columns is inefficient.*:UserWarning"
+        )
+        for item in items:
+            item.add_marker(decimal_conversion)
     if "network" in (config.getoption("markexpr") or ""):
         return
     skip = pytest.mark.skip(reason="needs a Databricks SQL warehouse; opt in with -m network")
