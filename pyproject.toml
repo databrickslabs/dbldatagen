@@ -31,7 +31,7 @@ dependencies = [
     "databricks-sdk~=0.57",
     "jmespath>=0.10.0,<1.1.0",
     "pyparsing>=3.0.0,<3.3.0",
-    "certifi~=2026.10.19",  # NOTE: enforce certifi version
+    "certifi>=2026.10.19",  # NOTE: floor only (CVE-2026-111943); a ceiling would block later trust-store fixes
 ]
 
 [project.urls]
